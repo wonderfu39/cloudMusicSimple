@@ -10,6 +10,9 @@ import { safeStorageProtector } from './credential-store.ts'
 import { closeDesktopLyrics, getDesktopLyricsWindow, initDesktopLyrics, restoreDesktopLyrics } from './desktop-lyrics.ts'
 import { PlaybackBridge } from './playback-bridge.ts'
 import { rendererUrl } from './renderer-url.ts'
+import { backgroundFile } from '../server/background-file.ts'
+import { accountGlass } from './account-glass.ts'
+import { windowGlass, type MacToolbar } from './window-glass.ts'
 
 const contentTypes: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
@@ -31,6 +34,9 @@ const preload = join(app.getAppPath(), 'dist-electron', 'preload.cjs')
 const isMac = process.platform === 'darwin'
 const hasMacToolbarCorners = isMac && Number.parseInt(process.getSystemVersion(), 10) >= 26
 let windowCornerRadius = isMac ? (hasMacToolbarCorners ? 16 : 10) : 0
+let applyGlass: ReturnType<typeof windowGlass> | undefined
+let playerOverlay: ReturnType<typeof accountGlass> | undefined
+let accountOverlay: ReturnType<typeof accountGlass> | undefined
 let server: Server | undefined
 let window: InstanceType<typeof BrowserWindow> | undefined
 let tray: InstanceType<typeof Tray> | undefined
@@ -132,7 +138,7 @@ function registerPlaybackBridge() {
 // Native fullscreen moves the traffic lights into the system toolbar above our content.
 function windowState(target?: BrowserWindow) {
   const fullScreen = target?.isFullScreen() ?? false
-  return { maximized: target?.isMaximized() ?? false, fullScreen, windowCornerRadius: fullScreen ? 0 : windowCornerRadius }
+  return { maximized: target?.isMaximized() ?? false, fullScreen, windowCornerRadius: fullScreen ? 0 : windowCornerRadius, glassAvailable: Boolean(target && applyGlass) }
 }
 
 function sendWindowState() {
@@ -186,6 +192,19 @@ function registerWindowControls() {
     if (isMainWindowEvent(event)) window?.close()
   })
   ipcMain.handle('window:get-state', event => windowState(isMainWindowEvent(event) ? window : undefined))
+  ipcMain.handle('window:position-overlay', (event, kind, bounds) => {
+    const overlay = kind === 'player' ? playerOverlay : kind === 'account' ? accountOverlay : undefined
+    if (!isMainWindowEvent(event) || !overlay) return false
+    if (bounds === null) {
+      overlay.close()
+      return true
+    }
+    return overlay.position(bounds)
+  })
+  ipcMain.handle('window:set-glass', (event, layout) => {
+    if (!isMainWindowEvent(event) || !applyGlass) return false
+    return applyGlass(layout, event.sender.getZoomFactor())
+  })
 }
 
 function createWindow() {
@@ -195,7 +214,10 @@ function createWindow() {
     minWidth: isMac ? 780 : 1024,
     minHeight: isMac ? 540 : 720,
     title: 'CloudMusic Simple',
-    backgroundColor: '#f4f4f6',
+    // Chromium must clear its backing store to alpha on every repaint. A clear background color
+    // alone can leave the previous page visible in the holes after changing the wallpaper.
+    transparent: hasMacToolbarCorners,
+    backgroundColor: hasMacToolbarCorners ? '#00000000' : '#f4f4f6',
     // The window appears with its first painted frame instead of an empty one.
     show: false,
     // Let web content reach the top edge while AppKit draws the window corners and controls.
@@ -208,8 +230,16 @@ function createWindow() {
     // Electron exposes its NSView handle but only AppKit can select the unified toolbar outline.
     const directory = app.isPackaged ? join(process.resourcesPath, 'native') : join(app.getAppPath(), '.local/mac-window')
     try {
-      const attachToolbar: (view: Buffer) => void = createRequire(import.meta.url)(join(directory, 'window-toolbar.node'))
-      attachToolbar(created.getNativeWindowHandle())
+      const attachToolbar: MacToolbar = createRequire(import.meta.url)(join(directory, 'window-toolbar.node'))
+      const handle = created.getNativeWindowHandle()
+      attachToolbar(handle)
+      if (typeof attachToolbar.setGlass === 'function') {
+        applyGlass = windowGlass(attachToolbar, handle, async () => (await backgroundFile.load())?.data ?? null, () => !created.isDestroyed())
+      }
+      if (attachToolbar.setAccountGlass) {
+        accountOverlay = accountGlass(created, attachToolbar)
+        playerOverlay = accountGlass(created, attachToolbar, 'player')
+      }
       windowCornerRadius = 26
     } catch (error) {
       // Keep the transparent title bar and ordinary native corners if the module cannot load.
@@ -244,14 +274,26 @@ function createWindow() {
   created.on('minimize', () => setNativePlaybackVisibility(created.webContents, false))
   created.on('restore', () => setNativePlaybackVisibility(created.webContents, true))
   created.on('page-title-updated', event => event.preventDefault())
-  created.webContents.setWindowOpenHandler(({ url }) => {
+  created.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    if (url === 'about:blank') {
+      const currentPage = created.webContents.getURL().split('#')[0]
+      const overlay = frameName === 'cloudmusic-account' ? accountOverlay : frameName === 'cloudmusic-player' ? playerOverlay : undefined
+      if (overlay && currentPage === rendererUrl('/')) {
+        return { action: 'allow', createWindow: overlay.create, overrideBrowserWindowOptions: { transparent: true, backgroundColor: '#00000000', webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } } }
+      }
+      return { action: 'deny' }
+    }
     void shell.openExternal(url)
     return { action: 'deny' }
   })
   void created.loadURL(rendererUrl('/'))
   created.on('closed', () => {
     clearTimeout(showFallback)
-    if (window === created) window = undefined
+    if (window !== created) return
+    playerOverlay = undefined
+    accountOverlay = undefined
+    applyGlass = undefined
+    window = undefined
   })
 }
 

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { ChevronLeft, Languages, Music2 } from 'lucide-vue-next'
 import { activeLineIndex } from '../shared/lyrics'
 import { prefersReducedMotion, type Lyrics } from '../shared/music'
+import { detailMotion, rememberCover, takeCover } from './detail-entry'
 import { useScrollFollow } from './scroll-follow'
 import { ApiError, useMusic } from './store'
 
@@ -25,6 +26,26 @@ const activeIndex = ref(-1)
 const loading = ref(false)
 const failure = ref('')
 const coverFailed = ref(false)
+const art = ref<HTMLElement>()
+const entry = takeCover(displayedSong.value?.id)
+const thumbnail = ref(entry?.thumbnail)
+let coverFlight: Animation | undefined
+
+function animateCover() {
+  const el = art.value
+  if (!entry || !el || entry.songId !== displayedSong.value?.id ||
+      prefersReducedMotion(store.preferences, matchMedia('(prefers-reduced-motion: reduce)').matches)) return
+  const end = el.getBoundingClientRect()
+  if (!entry.width || !end.width) return
+  // Keep the thumbnail visible while the large image decodes. Animate only the
+  // transform so the lyric column and the cover's final layout stay stationary.
+  el.classList.add('cover-in-flight')
+  coverFlight = el.animate([
+    { transform: `translate(${entry.x - end.x}px, ${entry.y - end.y}px) scale(${entry.width / end.width})` },
+    { transform: 'none' },
+  ], detailMotion)
+  coverFlight.onfinish = coverFlight.oncancel = () => el.classList.remove('cover-in-flight')
+}
 const viewport = ref<HTMLElement>()
 const list = ref<HTMLElement>()
 const { following, onWheel, onTouchStart, onTouchMove, onScrollKey } = useScrollFollow(viewport)
@@ -207,11 +228,23 @@ function scrollActive(immediate = false) {
   const index = activeIndex.value
   if (!container || index < 0 || !following.value || !heights.value[index]) return
   // Prefix offsets keep the target independent of whether the active row is currently mounted.
-  const target = verticalPadding.value + offsets.value[index] + (heights.value[index] - container.clientHeight) / 2
+  // Center the current lyric in the readable area while later lines pass behind the bar.
+  const inset = parseFloat(getComputedStyle(container).scrollPaddingBottom) || 0
+  const target = verticalPadding.value + offsets.value[index] + (heights.value[index] - container.clientHeight + inset) / 2
   const top = Math.max(0, Math.min(target, container.scrollHeight - container.clientHeight))
   const reduced = prefersReducedMotion(store.preferences, window.matchMedia('(prefers-reduced-motion: reduce)').matches)
   container.scrollTo({ top, behavior: immediate || reduced ? 'auto' : 'smooth' })
 }
+
+// Record the presentation rect even if Back interrupts the opening flight.
+onBeforeRouteLeave(() => {
+  const el = art.value
+  const song = displayedSong.value
+  if (!el || !song || window.desktopWindow?.usesCustomTitleBar !== false ||
+      prefersReducedMotion(store.preferences, matchMedia('(prefers-reduced-motion: reduce)').matches)) return
+  const { x, y, width } = el.getBoundingClientRect()
+  rememberCover({ songId: song.id, x, y, width, thumbnail: el.querySelector('img')?.currentSrc, returning: true })
+})
 
 function goBack() {
   if (router.options.history.state.back) router.back()
@@ -228,7 +261,11 @@ watch(() => displayedSong.value?.id, () => {
   following.value = true
   void load()
 }, { immediate: true })
-watch(coverUrl, () => { coverFailed.value = false })
+watch(coverUrl, () => {
+  coverFailed.value = false
+  thumbnail.value = undefined
+  coverFlight?.cancel()
+})
 watch([timed, lyricLines, () => store.position], syncActiveIndex, { immediate: true })
 watch(activeIndex, () => { void nextTick(() => scrollActive()) })
 watch(visibleLines, syncObservedRows, { flush: 'post' })
@@ -242,6 +279,7 @@ watch(lyricLines, resetVirtualization, { flush: 'post' })
 watch(showTranslation, invalidateTranslationHeights, { flush: 'post' })
 
 onMounted(() => {
+  animateCover()
   document.addEventListener('keydown', onKey)
   window.addEventListener('resize', updateViewportMetrics)
   rowObserver = new ResizeObserver(entries => {
@@ -263,6 +301,7 @@ onMounted(() => {
   scrollActive(true)
 })
 onBeforeUnmount(() => {
+  coverFlight?.cancel()
   request++
   document.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', updateViewportMetrics)
@@ -297,13 +336,17 @@ onBeforeUnmount(() => {
 
     <div v-else class="now-playing-layout">
       <div class="now-playing-left">
-        <div class="now-playing-art">
-          <img v-if="coverUrl && !coverFailed" :src="coverUrl" :alt="`${displayedSong.title} 专辑封面`" decoding="async" @error="coverFailed = true" />
-          <Music2 v-else :size="64" :stroke-width="1.2" />
+        <div ref="art" class="now-playing-art">
+          <img v-if="thumbnail" class="entry-thumbnail" :src="thumbnail" alt="" aria-hidden="true" />
+          <img v-if="coverUrl && !coverFailed" :src="coverUrl" :alt="`${displayedSong.title} 专辑封面`" decoding="async" @load="thumbnail = undefined" @error="coverFailed = true" />
+          <Music2 v-else-if="!thumbnail" :size="64" :stroke-width="1.2" />
         </div>
         <header class="now-playing-meta">
           <h1 :title="displayedSong.title">{{ displayedSong.title }}</h1>
-          <p :title="`${displayedSong.album} · ${displayedSong.artist}`">{{ displayedSong.album }} · {{ displayedSong.artist }}</p>
+          <p>
+            <span v-if="displayedSong.album" :title="displayedSong.album">{{ displayedSong.album }}</span>
+            <span v-if="displayedSong.artist" :title="displayedSong.artist">{{ displayedSong.artist }}</span>
+          </p>
         </header>
       </div>
 

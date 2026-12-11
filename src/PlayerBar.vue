@@ -1,11 +1,22 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { detailMotion, rememberCover, takeCover, type CoverEntry } from './detail-entry'
 import { AudioLines, Captions, Heart, ListMusic, LoaderCircle, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, X } from 'lucide-vue-next'
+import { useAccountGlass } from './account-glass'
 import CoverArt from './CoverArt.vue'
 import PlaybackQueue from './PlaybackQueue.vue'
-import { soundQualities, soundQualityLabels, type ChorusSegment, type PlayMode, type Song, type SoundQuality } from '../shared/music'
+import { prefersReducedMotion, soundQualities, soundQualityLabels, type ChorusSegment, type PlayMode, type Song, type SoundQuality } from '../shared/music'
 import { useMusic } from './store'
 
+const props = defineProps<{ nativePlayer?: boolean, detail?: boolean }>()
+const emit = defineEmits<{ playerInteraction: [] }>()
+const playerAnchor = ref<HTMLElement>()
+const footer = ref<HTMLElement>()
+const playerTarget = useAccountGlass(computed(() => Boolean(props.nativePlayer)), playerAnchor, footer, () => {
+  qualityOpen.value = false
+  queueOpen.value = false
+}, 'player')
 const store = useMusic()
 const queueOpen = ref(false)
 const queuePanel = ref<HTMLElement>()
@@ -49,6 +60,97 @@ const chorusMarks = computed(() => {
     }))
 })
 
+const wrapper = ref<HTMLElement>()
+let startBar: DOMRect | undefined
+let expand: Animation | undefined
+const mac = window.desktopWindow?.usesCustomTitleBar === false
+const allowMotion = () => !prefersReducedMotion(store.preferences, matchMedia('(prefers-reduced-motion: reduce)').matches)
+
+function warmDetail() {
+  if (mac) void import('./NowPlayingPage.vue').catch(() => undefined)
+}
+
+function captureCover(event: MouseEvent) {
+  if (!mac || event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || !allowMotion()) return
+  const cover = (event.currentTarget as HTMLElement).querySelector('.cover-art')
+  const track = displayedSong.value
+  if (!track || !cover) return
+  const rect = cover.getBoundingClientRect()
+  const origin = playerTarget.value ? playerAnchor.value?.getBoundingClientRect() : undefined
+  rememberCover({ songId: track.id, x: rect.x + (origin?.x ?? 0), y: rect.y + (origin?.y ?? 0),
+    width: rect.width, thumbnail: cover.querySelector('img')?.currentSrc })
+}
+
+// Capture before Vue commits either route, including browser Back and Escape.
+const removeRouteGuard = useRouter().beforeResolve((to, from) => {
+  if (!mac || !from.name || (to.name === 'now-playing') === (from.name === 'now-playing')) return
+  startBar = wrapper.value?.getBoundingClientRect()
+  wrapper.value?.classList.add('transport-morph')
+})
+
+let stopReturn: (() => void) | undefined
+function returnCover(source: CoverEntry) {
+  const target = footer.value?.querySelector<HTMLElement>('.now-playing-link .cover-art')
+  if (!source.thumbnail || !source.width || !target?.offsetWidth) return
+  const image = document.createElement('img')
+  image.className = 'returning-cover'
+  image.alt = ''
+  image.src = source.thumbnail
+  Object.assign(image.style, {
+    left: source.x + 'px', top: source.y + 'px', width: source.width + 'px', height: source.width + 'px',
+  })
+  document.body.append(image)
+  target.style.opacity = '0'
+  // Measure once while the bar is at its final layout. Following the moving
+  // panel during the flight would bend the path toward a different point every frame.
+  const rect = target.getBoundingClientRect()
+  const anchor = playerTarget.value ? playerAnchor.value?.getBoundingClientRect() : undefined
+  const dx = rect.x + (anchor?.x ?? 0) - source.x
+  const dy = rect.y + (anchor?.y ?? 0) - source.y
+  const flight = image.animate([
+    { transform: 'translate(0px, 0px) scale(1)' },
+    { transform: `translate(${dx}px, ${dy}px) scale(${rect.width / source.width})` },
+  ], detailMotion)
+  function finish() {
+    flight.onfinish = null
+    flight.cancel()
+    target?.style.removeProperty('opacity')
+    image.remove()
+    window.removeEventListener('resize', finish)
+    stopReturn = undefined
+  }
+  stopReturn = finish
+  flight.onfinish = finish
+  window.addEventListener('resize', finish)
+}
+watch(() => displayedSong.value?.id, () => stopReturn?.())
+
+watch(() => props.detail, detail => {
+  stopReturn?.()
+  expand?.cancel()
+  const start = startBar
+  startBar = undefined
+  const bar = wrapper.value
+  if (!bar) return
+  if (!start || !allowMotion()) { bar.classList.remove('transport-morph'); return }
+  const end = bar.getBoundingClientRect()
+  const frame = (progress: number) => {
+    // Cap overshoot near the viewport edges and keep the attached glass on-screen.
+    const mix = (a: number, b: number) => a + (b - a) * Math.min(1, progress) +
+      Math.sign(b - a) * Math.min(9, Math.abs(b - a) * Math.max(0, progress - 1))
+    return { left: Math.max(2, mix(start.left, end.left)) + 'px',
+      right: Math.max(2, innerWidth - mix(start.right, end.right)) + 'px',
+      bottom: Math.max(2, innerHeight - mix(start.bottom, end.bottom)) + 'px' }
+  }
+  if (!detail) {
+    const source = takeCover(displayedSong.value?.id, true)
+    if (source) returnCover(source)
+  }
+  // Both routes settle the glass on the same clock. Only the bar has a small rebound.
+  expand = bar.animate([frame(0), { ...frame(1.018), offset: .96 }, frame(1)], detailMotion)
+  expand.onfinish = () => bar.classList.remove('transport-morph')
+}, { flush: 'post' })
+
 function cyclePlayMode() {
   const mode = store.playback.mode
   const next = mode === 'loop' ? 'shuffle' : mode === 'shuffle' ? 'repeat-one' : 'loop'
@@ -83,9 +185,62 @@ watch([() => displayedSong.value?.id, () => store.authenticated], ([id, authenti
   })
 }, { immediate: true })
 
+// The non-activating child receives mouse events while keyboard focus stays in the
+// main window. Walk the real enabled controls in visual order and let Tab leave at either end.
+let keyboardControl: HTMLElement | undefined
+function markControl(control?: HTMLElement) {
+  keyboardControl?.removeAttribute('data-keyboard-focus')
+  keyboardControl = control
+  control?.setAttribute('data-keyboard-focus', '')
+  playerAnchor.value?.setAttribute('aria-label', control?.getAttribute('aria-label') ?? '音乐播放器')
+}
+function transportControls() {
+  return Array.from(footer.value?.querySelectorAll<HTMLElement>('a[href], button:enabled, input:enabled') ?? [])
+    .filter(control => control.getClientRects().length > 0)
+}
+function transportKey(event: KeyboardEvent) {
+  if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
+  const controls = transportControls()
+  const index = keyboardControl ? controls.indexOf(keyboardControl) : -1
+  if (event.key === 'Tab') {
+    const next = controls[index + (event.shiftKey ? -1 : 1)]
+    if (!next) return
+    markControl(next)
+  } else if (keyboardControl?.matches('input[type="range"]')) {
+    const range = keyboardControl as HTMLInputElement
+    if (event.key === 'Home') range.value = range.min
+    else if (event.key === 'End') range.value = range.max
+    else if (['ArrowRight', 'ArrowUp'].includes(event.key)) range.stepUp()
+    else if (['ArrowLeft', 'ArrowDown'].includes(event.key)) range.stepDown()
+    else return
+    range.dispatchEvent(new Event('input', { bubbles: true }))
+    range.dispatchEvent(new Event('change', { bubbles: true }))
+  } else if (event.key === 'Enter' || event.key === ' ') {
+    if (!event.repeat) keyboardControl?.click()
+  } else return
+  event.preventDefault()
+}
+function restoreControl(control?: HTMLElement) {
+  if (playerTarget.value) {
+    playerAnchor.value?.focus({ preventScroll: true })
+    markControl(control)
+  } else control?.focus({ preventScroll: true })
+}
+function scrollLibrary(event: WheelEvent) {
+  if (!playerTarget.value || event.ctrlKey || !event.deltaY) return
+  const list = props.detail ? document.querySelector<HTMLElement>('.lyrics-viewport') : document.getElementById('main')
+  if (!list) return
+  event.preventDefault()
+  // The native controls receive the gesture; let lyric following detach in the owner window.
+  if (props.detail) list.dispatchEvent(new WheelEvent('wheel', { deltaY: event.deltaY, deltaX: event.deltaX, shiftKey: event.shiftKey }))
+  const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? list.clientHeight : 1
+  list.scrollTop += event.deltaY * unit
+}
+
 function outside(event: PointerEvent) {
-  const target = event.target
-  if (!(target instanceof Node)) return
+  // Teleported controls belong to a second document and have a different Node constructor.
+  const target = event.target as Node | null
+  if (!target?.nodeType) return
   if (queueOpen.value && !queuePanel.value?.contains(target) && !queueButton.value?.contains(target)) {
     queueOpen.value = false
   }
@@ -98,18 +253,20 @@ function outside(event: PointerEvent) {
 function placeQualityMenu(width: number) {
   const button = qualityButton.value
   if (!button) return
+  // Controls in the attached panel report coordinates relative to the bar.
+  const origin = playerTarget.value ? playerAnchor.value?.getBoundingClientRect() : undefined
   const buttonRect = button.getBoundingClientRect()
   // Clear the whole player chrome; gap from the icon alone still sits on the bar.
   const playerRect = (button.closest('.player') ?? button).getBoundingClientRect()
   const gap = 12
   const left = Math.max(8, Math.min(
-    buttonRect.left + buttonRect.width / 2 - width / 2,
+    (origin?.left ?? 0) + buttonRect.left + buttonRect.width / 2 - width / 2,
     window.innerWidth - width - 8,
   ))
   qualityMenuStyle.value = {
     left: `${Math.round(left)}px`,
     right: 'auto',
-    bottom: `${Math.round(window.innerHeight - playerRect.top + gap)}px`,
+    bottom: `${Math.round(window.innerHeight - (origin?.top ?? playerRect.top) + gap)}px`,
   }
 }
 
@@ -161,7 +318,7 @@ async function toggleQuality(event: MouseEvent) {
 async function chooseQuality(quality: SoundQuality) {
   qualityOpen.value = false
   await store.setSoundQuality(quality)
-  qualityButton.value?.focus({ preventScroll: true })
+  restoreControl(qualityButton.value)
 }
 
 function closeOverlaysOnEscape(event: KeyboardEvent) {
@@ -175,7 +332,7 @@ function closeOverlaysOnEscape(event: KeyboardEvent) {
     event.preventDefault()
     event.stopPropagation()
     qualityOpen.value = false
-    qualityButton.value?.focus({ preventScroll: true })
+    restoreControl(qualityButton.value)
     return
   }
   if (!queueOpen.value) return
@@ -183,7 +340,7 @@ function closeOverlaysOnEscape(event: KeyboardEvent) {
   event.preventDefault()
   event.stopPropagation()
   queueOpen.value = false
-  queueButton.value?.focus({ preventScroll: true })
+  restoreControl(queueButton.value)
 }
 
 function selectTrack(index: number, track: Song) {
@@ -212,6 +369,9 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', outside)
   window.removeEventListener('keydown', closeOverlaysOnEscape, true)
   window.removeEventListener('resize', positionQualityMenu)
+  expand?.cancel()
+  stopReturn?.()
+  removeRouteGuard()
   unsubscribeDesktopLyrics?.()
 })
 </script>
@@ -237,14 +397,17 @@ onBeforeUnmount(() => {
     >{{ soundQualityLabels[quality] }}</button>
   </div>
   </Transition>
-  <div class="player-wrapper">
+  <div ref="wrapper" class="player-wrapper">
     <div v-if="store.playerError || store.likeError" class="player-notice glass" role="status">
       {{ store.playerError || store.likeError }}
       <button class="icon-button" aria-label="关闭提示" @click="store.playerError = ''; store.likeError = ''"><X :size="16" /></button>
     </div>
-    <footer class="player glass" aria-label="音乐播放器">
-      <div class="now-playing">
-        <RouterLink class="now-playing-link" :to="{ name: 'now-playing' }" aria-label="打开播放页" title="打开播放页">
+    <div v-if="nativePlayer" ref="playerAnchor" class="player-anchor" :data-detail="detail" :tabindex="playerTarget ? 0 : -1" role="group" aria-label="音乐播放器"
+      @focus="markControl(transportControls()[0])" @blur="markControl()" @keydown="transportKey" :style="playerTarget ? undefined : { position: 'absolute', inset: '0', pointerEvents: 'none' }" />
+    <Teleport :to="playerTarget || 'body'" :disabled="!playerTarget">
+    <footer ref="footer" @wheel="scrollLibrary" @pointerdown="outside($event); emit('playerInteraction')" class="player glass" :class="{ 'detail-player': detail }" aria-label="音乐播放器">
+      <div v-if="!detail" class="now-playing">
+        <RouterLink @pointerenter="warmDetail" @focus="warmDetail" @click.capture="captureCover" class="now-playing-link" :to="{ name: 'now-playing' }" aria-label="打开播放页" title="打开播放页">
           <CoverArt :artwork="displayedSong?.artwork" />
           <div><strong>{{ displayedSong?.title ?? '暂无播放' }}</strong>
             <small v-if="loadingSound" class="loading-sound" role="status">正在加载音源…</small>
@@ -290,5 +453,6 @@ onBeforeUnmount(() => {
         <button ref="queueButton" class="icon-button queue-button" :aria-pressed="queueOpen" :aria-controls="queueOpen ? 'playback-queue' : undefined" aria-label="播放队列" @click="toggleQueue"><ListMusic :size="18" /></button>
       </div>
     </footer>
+    </Teleport>
   </div>
 </template>

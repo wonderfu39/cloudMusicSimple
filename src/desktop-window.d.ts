@@ -1,9 +1,11 @@
 import type { DesktopLyricsState, PlaybackPoll, PlaybackSnapshot } from '../shared/music'
+import type { AccountGlassBounds, GlassLayout } from '../shared/window-glass'
 
 export interface DesktopWindowState {
   maximized: boolean
   fullScreen: boolean
   windowCornerRadius: number
+  glassAvailable: boolean
 }
 
 declare global {
@@ -14,6 +16,8 @@ declare global {
       toggleMaximize(): void
       close(): void
       getState(): Promise<DesktopWindowState>
+      positionOverlay(kind: 'account' | 'player', bounds: AccountGlassBounds | null): Promise<boolean>
+      setGlass(layout: GlassLayout | null): Promise<boolean>
       onStateChanged(listener: (state: DesktopWindowState) => void): () => void
     }
     desktopPlayback?: {

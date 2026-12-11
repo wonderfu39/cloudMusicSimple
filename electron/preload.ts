@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { DesktopLyricsState, PlaybackPoll, PlaybackSnapshot } from '../shared/music'
 import type { DesktopWindowState } from '../src/desktop-window'
+import type { AccountGlassBounds, GlassLayout } from '../shared/window-glass'
 
 contextBridge.exposeInMainWorld('desktopWindow', {
   usesCustomTitleBar: process.platform !== 'darwin',
@@ -8,6 +9,8 @@ contextBridge.exposeInMainWorld('desktopWindow', {
   toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),
   close: () => ipcRenderer.send('window:close'),
   getState: () => ipcRenderer.invoke('window:get-state') as Promise<DesktopWindowState>,
+  positionOverlay: (kind: 'account' | 'player', bounds: AccountGlassBounds | null) => ipcRenderer.invoke('window:position-overlay', kind, bounds) as Promise<boolean>,
+  setGlass: (layout: GlassLayout | null) => ipcRenderer.invoke('window:set-glass', layout) as Promise<boolean>,
   onStateChanged: (listener: (state: DesktopWindowState) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: DesktopWindowState) => listener(state)
     ipcRenderer.on('window:state-changed', handler)
