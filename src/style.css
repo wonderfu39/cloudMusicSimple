@@ -509,6 +509,12 @@ input[type="range"]::-moz-range-thumb { width: 9px; height: 9px; border-radius: 
 .queue-switch small { margin-left: 2px; }
 .queue-switch .clear-recent { margin-left: auto; color: var(--brand-ink, var(--brand)); }
 .queue-switch button:hover { background: var(--hover); }
+/* In a detached menu viewport units are relative to the panel itself. Match
+   the queue cap supplied by the parent instead, including during tab changes. */
+.mac-shell .queue-switch ~ :is(ol, .queue-empty) {
+  min-height: min(var(--queue-space), var(--queue-limit, min(52vh, 420px)));
+}
+.mac-shell .queue-switch ~ .queue-empty { display: grid; place-items: center; margin: 6px 0 0; }
 /* The virtual spacers own the scroll position as rows enter and leave the DOM. */
 .queue-panel ol { list-style: none; padding: 0; margin: 6px 0 0; overflow-y: auto; overflow-anchor: none; max-height: min(52vh, 420px); scrollbar-width: none; }
 .queue-panel ol::-webkit-scrollbar { display: none; }
@@ -855,7 +861,12 @@ html.overlay-document, .overlay-document body { min-width: 0; background: transp
 .entry-thumbnail { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .mac-shell .now-playing .cover-art { position: relative; }
 .mac-shell .pending-artwork { position: absolute; inset: 0; margin: auto; pointer-events: none; }
-.mac-shell .outgoing-cover { position: absolute; inset: 0; pointer-events: none; opacity: 0; }
+/* Keep the rear artwork opaque until the new front layer finishes blending.
+   Neither waiting for an image nor swapping layers changes the cover's bounds. */
+.mac-shell .artwork-layer { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; opacity: 0; }
+.mac-shell .artwork-layer:is(.visible, .underlay) { opacity: 1; }
+.mac-shell .artwork-layer.blending { z-index: 1; }
+.mac-shell .entry-thumbnail { z-index: 2; }
 
 .mac-shell.now-playing-route .player-wrapper { inset-inline: 14px; bottom: 12px; }
 /* Keep the reading position fixed while full-screen transport goes idle. */
@@ -882,7 +893,8 @@ html.overlay-document, .overlay-document body { min-width: 0; background: transp
 .player-actions.has-volume .icon-button { width: clamp(24px, 15%, 32px); }
 .player-actions.has-volume input { min-width: 32px; max-width: 128px; }
 .player-actions.has-volume .volume-value { min-width: 36px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
-.returning-cover { position: fixed; pointer-events: none; z-index: 20; object-fit: cover; transform-origin: top left; border-radius: 8px; }
+.returning-cover { position: fixed; overflow: hidden; pointer-events: none; z-index: 20; transform-origin: top left; border-radius: 8px; }
+.returning-cover > :is(img, canvas) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .mac-shell.now-playing-route .main-shell { bottom: 0; }
 .mac-shell .now-playing-layout { padding-bottom: 0; }
 @media (min-width: 701px) {
@@ -905,7 +917,12 @@ html.overlay-document, .overlay-document body { min-width: 0; background: transp
      scale alone would leave the specular rim at its old coordinates. */
   .mac-shell:not(.performance-mode) .search-form { transition: max-width .24s cubic-bezier(.22, .8, .32, 1); }
   .mac-shell:not(.performance-mode) .search-form:focus-within { max-width: 466px; }
-  .mac-shell:not(.performance-mode) .outgoing-cover { animation: cover-fade .15s ease-out; }
+  .mac-shell:not(.performance-mode) .artwork-layer.blending { transition: opacity var(--blend-duration) ease-in-out; }
+  /* Cached images can decode before their first paint. Give even those layers
+     a transparent starting frame without stalling the renderer for another tick. */
+  @starting-style {
+    .mac-shell:not(.performance-mode) .artwork-layer.blending.visible { opacity: 0; }
+  }
   .mac-shell:not(.performance-mode) .round-play {
     transition: transform .22s cubic-bezier(.2, 1.65, .43, 1), background-color .15s;
   }
@@ -920,7 +937,6 @@ html.overlay-document, .overlay-document body { min-width: 0; background: transp
   /* The caption starts near the end of the cover flight. Keep the final fade short. */
   .mac-shell.now-playing-route:not(.performance-mode) .now-playing-meta { animation-duration: .18s; }
 }
-@keyframes cover-fade { from { opacity: 1; } to { opacity: 0; } }
 @keyframes playback-glyph {
   from { opacity: .55; transform: scale(.75); }
   68% { opacity: 1; transform: scale(1.06); }

@@ -7,6 +7,7 @@ import { activeLineIndex } from '../shared/lyrics'
 import { prefersReducedMotion, type Lyrics } from '../shared/music'
 import { bridgeCover, detailMotion, rememberCover, takeCover, visibleCover } from './detail-entry'
 import { useScrollFollow } from './scroll-follow'
+import { revealContent } from './player-feedback'
 import { useLyricSong } from './lyric-song'
 import { lyricScrollPadding } from './lyric-progress'
 import PlayingArtwork from './PlayingArtwork.vue'
@@ -37,6 +38,7 @@ const loading = ref(false)
 const failure = ref('')
 const coverFailed = ref(false)
 const art = ref<HTMLElement>()
+const caption = ref<HTMLElement>()
 const entry = takeCover(displayedSong.value?.id)
 // Reveal the title after the artwork has crossed the caption on its way up.
 const captionDelay = entry ? Math.round((entry.duration ?? detailMotion.duration) * .85) + 'ms' : undefined
@@ -307,7 +309,10 @@ onBeforeRouteLeave(() => {
   const song = displayedSong.value
   if (!el || !song || !mac || reducedMotion()) return
   const { x, y, width } = el.getBoundingClientRect()
-  rememberCover({ songId: song.id, x, y, width, preview: visibleCover(el), returning: true })
+  // If the next song is still decoding, start Back from the pixels on screen.
+  // The player must never use that temporary frame as the new song's thumbnail.
+  const preview = visibleCover(el, true)
+  rememberCover({ songId: song.id, x, y, width, preview, returning: true })
 })
 
 function goBack() {
@@ -327,9 +332,14 @@ watch(lyricSong, () => {
 }, { immediate: true })
 watch(coverUrl, () => {
   coverFailed.value = false
+  // The artwork can change inside its moving frame without jumping to the destination.
   releasePreview?.()
-  coverFlight?.cancel()
 })
+watch(() => displayedSong.value?.id, (id, _, cleanup) => {
+  // The entrance already has a delayed caption. Don't reveal it under the moving cover.
+  if (!mac || !id || !caption.value || reducedMotion() || coverFlight?.playState === 'running') return
+  cleanup(revealContent(caption.value, 0, 8))
+}, { flush: 'post' })
 watch([timed, lyricLines, () => store.position, () => store.pendingSong], syncActiveIndex, { immediate: true })
 // Do not let a queued centering frame undo a wheel, touch or keyboard scroll.
 watch(following, enabled => { if (!enabled) stopFollowingAnimation() }, { flush: 'sync' })
@@ -409,7 +419,7 @@ onBeforeUnmount(() => {
           <img v-else-if="coverUrl && !coverFailed" :key="coverUrl" :src="coverUrl" :alt="`${displayedSong.title} 专辑封面`" decoding="async" @error="coverFailed = true" />
           <Music2 v-else :size="64" :stroke-width="1.2" />
         </div>
-        <header class="now-playing-meta" :style="{ animationDelay: captionDelay }">
+        <header ref="caption" class="now-playing-meta" :style="{ animationDelay: captionDelay }">
           <h1 :title="displayedSong.title">{{ displayedSong.title }}</h1>
           <p>
             <span v-if="displayedSong.album" :title="displayedSong.album">{{ displayedSong.album }}</span>

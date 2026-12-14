@@ -1,7 +1,7 @@
 {
   "name": "cloud-music-simple",
   "version": "1.5.4",
-  "macVersion": "1.5.5-mac.1",
+  "macVersion": "1.5.5-mac.2",
   "description": "第三方网易云音乐播放器",
   "main": "dist-electron/main.js",
   "scripts": {

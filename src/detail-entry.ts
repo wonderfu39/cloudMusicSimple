@@ -24,11 +24,13 @@ export interface CoverEntry {
 
 /** The detail image stays in the main document on Back. Move the decoded node
  * with the flight instead of synchronously rasterizing a full album on click. */
-export function visibleCover(cover: Element) {
+export function visibleCover(cover: Element, includePrevious = false) {
   const preview = cover.querySelector<HTMLCanvasElement | HTMLImageElement>('.entry-thumbnail')
   if (preview) return preview
   const img = cover.querySelector<HTMLImageElement>('img:not(.outgoing-cover)')
   if (img?.complete && img.naturalWidth) return img
+  // Back can temporarily carry the previous frame. A new entry must never cache it.
+  if (includePrevious) return cover.querySelector<HTMLImageElement>('img.outgoing-cover.visible') ?? undefined
 }
 
 /** Moving an image into another Electron document can request its URL again.

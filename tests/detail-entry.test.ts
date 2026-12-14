@@ -44,6 +44,22 @@ test('Back reuses the visible artwork and never copies it over a ready player th
   assert.equal(visibleCover(detail), undefined)
 })
 
+test('only Back can borrow the previous visible frame while a replacement decodes', () => {
+  const outgoing = { complete: true, naturalWidth: 300 }
+  const pending = { complete: false, naturalWidth: 0 }
+  const cover = {
+    querySelector: (selector: string) => {
+      if (selector === 'img.outgoing-cover.visible') return outgoing
+      if (selector === 'img:not(.outgoing-cover)') return pending
+    },
+  } as unknown as Element
+  assert.equal(visibleCover(cover), undefined)
+  assert.equal(visibleCover(cover, true), outgoing)
+  pending.complete = true
+  pending.naturalWidth = 600
+  assert.equal(visibleCover(cover, true), pending)
+})
+
 test('Hover and click share a bounded bitmap and a cancelled return cannot add it after the next song', async t => {
   const copies: number[] = []
   const art = { naturalWidth: 1440, naturalHeight: 1080, ownerDocument: {}, remove() {} } as HTMLImageElement

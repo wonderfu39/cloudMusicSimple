@@ -4,6 +4,7 @@ import { GripVertical } from 'lucide-vue-next'
 import type { Song } from '../shared/music'
 import CoverArt from './CoverArt.vue'
 import { useScrollFollow } from './scroll-follow'
+import { queueRowHeight as rowHeight } from './player-feedback'
 
 const props = defineProps<{
   queue: Song[]
@@ -15,7 +16,6 @@ const props = defineProps<{
 const emit = defineEmits<{ select: [index: number, track: Song] }>()
 const list = ref<HTMLOListElement>()
 const { following, browse, onWheel, onTouchStart, onTouchMove, onScrollKey } = useScrollFollow(list)
-const rowHeight = 42
 const overscan = 3
 const first = ref(0)
 const last = ref(13)
@@ -121,7 +121,32 @@ function drop(event: PointerEvent) {
   updateDrag()
   const { from, to, revision } = drag.value
   cancelDrag()
-  if (from !== to) void props.move?.(from, to, revision)
+  if (from !== to) void moveRow(from, to, revision)
+}
+
+async function moveRow(from: number, to: number, revision: string, keyboard = false) {
+  const song = props.queue[from]
+  if (!await props.move?.(from, to, revision)) return
+  await nextTick()
+  const element = list.value
+  // A different command can replace the queue while the move is in flight.
+  if (!element || props.revision === revision || props.queue[to]?.id !== song?.id) return
+  if (keyboard) element.querySelector<HTMLButtonElement>('[data-queue-index="' + to + '"]')?.focus()
+  if (props.reducedMotion || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+
+  // Only the displaced neighbours travel a row. Land the moved song at its
+  // destination even for a drag across thousands of unmounted virtual rows.
+  const delta = Math.sign(to - from) * rowHeight
+  for (const button of element.querySelectorAll<HTMLElement>('[data-queue-index]')) {
+    const index = Number(button.dataset.queueIndex)
+    if (index < Math.min(from, to) || index > Math.max(from, to)) continue
+    const start = index === to
+      ? { opacity: .48, transform: 'scale(.985)' }
+      : { opacity: 1, transform: 'translateY(' + delta + 'px)' }
+    button.parentElement?.animate([start, { opacity: 1, transform: 'none' }], {
+      duration: 180, easing: 'cubic-bezier(.22,.76,.28,1)',
+    })
+  }
 }
 
 async function onKey(event: KeyboardEvent) {
@@ -136,11 +161,7 @@ async function onKey(event: KeyboardEvent) {
     const from = Number(row.dataset.queueIndex)
     const to = from + (event.key === 'ArrowUp' ? -1 : 1)
     if (to < 0 || to >= props.queue.length || event.repeat) return
-    // Restore keyboard focus on the moved entry after Vue has keyed the rows again.
-    if (await props.move(from, to, props.revision)) {
-      await nextTick()
-      list.value?.querySelector<HTMLButtonElement>('[data-queue-index="' + to + '"]')?.focus()
-    }
+    await moveRow(from, to, props.revision, true)
     return
   }
   onScrollKey(event)

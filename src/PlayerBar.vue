@@ -5,7 +5,7 @@ import { bridgeCover, detailLeg, detailMotion, prepareCover, rememberCover, take
 import { AudioLines, Captions, Heart, ListMusic, LoaderCircle, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from 'lucide-vue-next'
 import { useFullscreenTransport } from './fullscreen-transport'
 import { useOverlayGlass } from './overlay-glass'
-import { likeFeedback, useMenuMotion } from './player-feedback'
+import { likeFeedback, queueRowHeight, revealContent, useMenuMotion } from './player-feedback'
 import CoverArt from './CoverArt.vue'
 import PlaybackQueue from './PlaybackQueue.vue'
 import { prefersReducedMotion, soundQualities, soundQualityLabels, type ChorusSegment, type PlayMode, type Song, type SoundQuality } from '../shared/music'
@@ -39,8 +39,13 @@ async function showVolume(open: boolean) {
   await nextTick()
   restoreControl(open ? volumeRange.value : volumeButton.value)
 }
+watch(volumeOpen, (open, _, cleanup) => {
+  if (mac && volumeGroup.value && allowMotion()) cleanup(revealContent(volumeGroup.value, open ? 8 : -4, 0))
+}, { flush: 'post' })
+
 const recentReader = mac ? window.desktopPlayback?.recent : undefined
 const showRecent = ref(false)
+const recentReady = ref(false)
 const recent = shallowRef<Song[]>([])
 const confirmingClear = ref(false)
 let recentRequest = 0
@@ -48,19 +53,11 @@ let recentRequest = 0
 async function refreshRecent(clear = false) {
   const request = ++recentRequest
   const tracks = await recentReader?.(clear).catch(() => [])
-  if (request === recentRequest && showRecent.value) recent.value = tracks ?? []
+  if (request !== recentRequest || !showRecent.value) return
+  recent.value = tracks ?? []
+  recentReady.value = true
 }
 
-// An old response must not reappear after logout, dismissal or clearing history.
-watch([queueOpen, () => store.authenticated], () => {
-  ++recentRequest
-  showRecent.value = confirmingClear.value = false
-  recent.value = []
-})
-watch([showRecent, () => store.playback.song?.id, () => store.playback.buffering], () => {
-  confirmingClear.value = false
-  if (showRecent.value) void refreshRecent()
-})
 const queuePanel = ref<HTMLElement>()
 const queueButton = ref<HTMLButtonElement>()
 const qualityOpen = ref(false)
@@ -70,6 +67,30 @@ const qualityMenuStyle = ref<Record<string, string>>({})
 const menuAnchor = ref<HTMLElement>()
 const requested = computed(() => queueOpen.value ? 'queue' : qualityOpen.value ? 'quality' : undefined)
 const { shown, scale } = useMenuMotion(requested, computed(() => Boolean(props.nativePlayer)), allowMotion)
+
+// The native menu is pinned by its bottom edge. Reserve the taller tab so the
+// tab buttons don't jump away from the pointer while the history IPC resolves.
+const queueStyle = computed(() => recentReader
+  ? { '--queue-space': Math.max(1, store.playback.queue.length, recent.value.length) * queueRowHeight + 'px' }
+  : undefined)
+// Preserve the visible tab through the closing animation, but invalidate a
+// destructive confirmation immediately and never resurrect history on logout.
+watch([shown, () => store.authenticated], () => {
+  ++recentRequest
+  showRecent.value = confirmingClear.value = false
+  recentReady.value = false
+  recent.value = []
+})
+watch([queueOpen, showRecent, () => store.playback.song?.id, () => store.playback.buffering], () => {
+  confirmingClear.value = false
+  if (queueOpen.value && showRecent.value) void refreshRecent()
+  else ++recentRequest
+})
+watch([showRecent, recentReady], ([show, ready], _, cleanup) => {
+  const list = queuePanel.value?.querySelector<HTMLElement>('ol, .queue-empty')
+  if (!queueOpen.value || !list || !allowMotion() || (show && !ready)) return
+  cleanup(revealContent(list, show ? 8 : -8, 0))
+}, { flush: 'post' })
 
 function triggerX() {
   const button = shown.value === 'queue' ? queueButton.value : qualityButton.value
@@ -109,6 +130,10 @@ const chorusSegments = shallowRef<ChorusSegment[]>([])
 let chorusRequest = 0
 const song = computed(() => store.playback.song)
 const displayedSong = computed(() => store.pendingSong ?? song.value)
+const caption = ref<HTMLElement>()
+watch(() => displayedSong.value?.id, (id, _, cleanup) => {
+  if (mac && id && caption.value && allowMotion()) cleanup(revealContent(caption.value, 0, 4))
+}, { flush: 'post' })
 const loadingSound = computed(() => Boolean(store.pendingSong) || store.playback.buffering === true)
 const active = computed(() => store.playback.playing)
 const position = computed(() => {
@@ -174,24 +199,26 @@ const wrapper = ref<HTMLElement>()
 let startBar: DOMRect | undefined
 let expand: Animation | undefined
 let leg = detailLeg(false)
-let returningImage: CoverEntry['preview']
+let returning: { frame: HTMLElement; preview: NonNullable<CoverEntry['preview']>; songId?: string } | undefined
 
 function warmDetail() {
   if (!mac) return
   void import('./NowPlayingPage.vue').catch(() => undefined)
   const cover = footer.value?.querySelector('.now-playing-link .cover-art')
-  if (!returningImage && cover && allowMotion()) void prepareCover(visibleCover(cover))
+  if (!returning && cover && allowMotion()) void prepareCover(visibleCover(cover))
 }
 
 async function captureCover() {
   // A second click mid-return must start at the visible image, not the hidden thumbnail.
-  const cover = returningImage ?? footer.value?.querySelector('.now-playing-link .cover-art')
+  const cover = returning?.frame ?? footer.value?.querySelector('.now-playing-link .cover-art')
   const track = displayedSong.value
   if (!track || !cover || !allowMotion()) return
-  const preview = returningImage ?? await prepareCover(visibleCover(cover))
+  let preview: CoverEntry['preview']
+  if (!returning) preview = await prepareCover(visibleCover(cover))
+  else if (returning.songId === track.id) preview = returning.preview
   if (!cover.isConnected || track.id !== displayedSong.value?.id) return
   const rect = cover.getBoundingClientRect()
-  const origin = playerTarget.value && !returningImage ? playerAnchor.value?.getBoundingClientRect() : undefined
+  const origin = playerTarget.value && !returning ? playerAnchor.value?.getBoundingClientRect() : undefined
   rememberCover({ songId: track.id, x: rect.x + (origin?.x ?? 0), y: rect.y + (origin?.y ?? 0),
     width: rect.width, duration: leg.duration, preview })
 }
@@ -211,22 +238,42 @@ let stopReturn: (() => void) | undefined
 function returnCover(source: CoverEntry) {
   const target = footer.value?.querySelector<HTMLElement>('.now-playing-link .cover-art')
   if (!source.preview || !source.width || !target?.offsetWidth) return
-  const image = source.preview
-  image.className = 'returning-cover'
-  image.setAttribute('aria-hidden', 'true')
-  Object.assign(image.style, {
+  // Keep the motion on a stable frame. A track change can now replace its
+  // contents without restarting the clock or snapping to the floating bar.
+  const frame = document.createElement('div')
+  frame.className = 'returning-cover'
+  frame.setAttribute('aria-hidden', 'true')
+  Object.assign(frame.style, {
     left: source.x + 'px', top: source.y + 'px', width: source.width + 'px', height: source.width + 'px',
   })
-  document.body.append(image)
-  returningImage = image
+  const temporary = source.preview.classList.contains('outgoing-cover')
+  source.preview.className = ''
+  frame.append(source.preview)
+  document.body.append(frame)
+  returning = { frame, preview: source.preview, songId: temporary ? undefined : source.songId }
   target.style.opacity = '0'
+
+  // Only copy a *replacement* thumbnail, and only after the native panel has
+  // loaded it. A later song, reversal or completed flight invalidates the copy.
+  async function refresh(event: Event) {
+    const id = displayedSong.value?.id
+    if (!id || !returning || returning.songId === id || !target) return
+    const image = visibleCover(target)
+    if (!image || event.target !== image) return
+    const preview = await prepareCover(image)
+    if (!preview || returning?.frame !== frame || displayedSong.value?.id !== id || image !== visibleCover(target)) return
+    frame.replaceChildren(returning.preview, preview)
+    returning = { frame, preview, songId: id }
+    preview.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: 'ease-out' })
+  }
+  target.addEventListener('load', refresh, true)
   // Measure once while the bar is at its final layout. Following the moving
   // panel during the flight would bend the path toward a different point every frame.
   const rect = target.getBoundingClientRect()
   const anchor = playerTarget.value ? playerAnchor.value?.getBoundingClientRect() : undefined
   const dx = rect.x + (anchor?.x ?? 0) - source.x
   const dy = rect.y + (anchor?.y ?? 0) - source.y
-  const flight = image.animate([
+  const flight = frame.animate([
     { transform: 'translate(0px, 0px) scale(1)' },
     { transform: `translate(${dx}px, ${dy}px) scale(${rect.width / source.width})` },
   ], { ...detailMotion, duration: leg.duration })
@@ -234,19 +281,22 @@ function returnCover(source: CoverEntry) {
     flight.onfinish = null
     flight.cancel()
     target?.style.removeProperty('opacity')
-    image.remove()
-    returningImage = undefined
+    target?.removeEventListener('load', refresh, true)
+    frame.remove()
+    returning = undefined
     window.removeEventListener('resize', finish)
     stopReturn = undefined
   }
   stopReturn = finish
   flight.onfinish = () => {
+    const preview = returning?.songId === displayedSong.value?.id ? returning?.preview : undefined
     finish()
-    stopReturn = bridgeCover(target, image)
+    if (preview === source.preview) stopReturn = bridgeCover(target, preview)
   }
   window.addEventListener('resize', finish)
 }
-watch(() => displayedSong.value?.id, () => stopReturn?.())
+// Invalidate a landed thumbnail on the next selection, but let an active flight finish.
+watch(() => displayedSong.value?.id, id => { if (!returning || !id) stopReturn?.() })
 
 watch(() => props.detail, detail => {
   stopReturn?.()
@@ -539,7 +589,7 @@ onBeforeUnmount(() => {
     :class="shown === 'quality' ? 'quality-menu' : 'queue-panel'" :style="shown === 'quality' ? qualityMenuStyle : undefined" aria-hidden="true" />
   <Teleport :to="menuTarget || 'body'" :disabled="!menuTarget">
   <Transition name="panel-up" :css="!nativePlayer">
-  <div v-if="shown === 'queue'" :inert="!queueOpen" id="playback-queue" ref="queuePanel" class="queue-panel glass" role="region" aria-label="播放队列" tabindex="-1">
+  <div v-if="shown === 'queue'" :inert="!queueOpen" id="playback-queue" ref="queuePanel" class="queue-panel glass" :style="queueStyle" role="region" aria-label="播放队列" tabindex="-1">
     <div v-if="recentReader" class="queue-title queue-switch">
       <button type="button" :aria-pressed="!showRecent" @click="showRecent = false">播放队列 <small>{{ store.playback.queue.length }}</small></button>
       <button type="button" :aria-pressed="showRecent" @click="showRecent = true">最近播放</button>
@@ -548,7 +598,8 @@ onBeforeUnmount(() => {
     </div>
     <div v-else class="queue-title"><strong>播放队列 <small>{{ store.playback.queue.length }} 首</small></strong></div>
     <template v-if="showRecent">
-      <p v-if="!recent.length" class="queue-empty">还没有播放记录</p>
+      <p v-if="!recentReady" class="queue-empty" role="status" aria-busy="true" aria-label="正在读取最近播放"></p>
+      <p v-else-if="!recent.length" class="queue-empty">还没有播放记录</p>
       <PlaybackQueue v-else :queue="recent" :current-index="-1" :reduced-motion="store.preferences.performanceMode" @select="selectTrack" />
     </template>
     <p v-else-if="!store.playback.queue.length" class="queue-empty">播放歌曲或把它加入队列</p>
@@ -585,7 +636,7 @@ onBeforeUnmount(() => {
       <div v-if="!detail" class="now-playing">
         <RouterLink @pointerenter="warmDetail" @focus="warmDetail" class="now-playing-link" :to="{ name: 'now-playing' }" aria-label="打开播放页" title="打开播放页">
           <CoverArt :artwork="displayedSong?.artwork" priority :animate="mac && allowMotion()" />
-          <div><strong>{{ displayedSong?.title ?? '暂无播放' }}</strong>
+          <div ref="caption"><strong>{{ displayedSong?.title ?? '暂无播放' }}</strong>
             <small v-if="loadingSound" class="loading-sound" role="status">{{ displayedSong?.artist }} 正在加载音源…</small>
             <small v-else-if="previewText" class="seek-preview">{{ previewText }}</small>
             <small v-else>{{ displayedSong?.artist ?? '选择一首歌开始' }}</small>
