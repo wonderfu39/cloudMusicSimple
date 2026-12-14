@@ -11,6 +11,10 @@ coverage/
 # Local runtime data
 /data/
 /community-session.dat*
+/mac-login.dat*
+/listening.json*
+*.p12
+*.p8
 /settings.json
 /background.png
 /background.jpg

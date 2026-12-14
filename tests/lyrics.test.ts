@@ -39,7 +39,10 @@ test('YRC line parsing joins word segments and ignores metadata', () => {
   ].join('\n')), {
     timed: true,
     lines: [
-      { timeMs: 1000, text: '你好' },
+      { timeMs: 1000, text: '你好', words: [
+        { startMs: 1000, durationMs: 500, text: '你' },
+        { startMs: 1500, durationMs: 500, text: '好' },
+      ] },
       { timeMs: 3000, text: '世界' },
     ],
   })
@@ -105,4 +108,18 @@ test('active lyric line follows the last timestamp at or before playback', () =>
   assert.equal(activeLineIndex(lines, 9000), 2)
   assert.equal(activeLineIndex([{ text: '无时间' }], 9000), -1)
   assert.equal(activeLineIndex([], 9000), -1)
+})
+test('aligned word timing preserves translations and literal punctuation without inventing durations', () => {
+  const lyrics = normalizeLyrics({
+    lrc: { lyric: '[00:01.00]Hi (you)\n[00:03.00]Other text\n[00:05.00]Late' },
+    tlyric: { lyric: '[00:01.00]你好' },
+    yrc: { lyric: '[1000,1100](1000,400,0)Hi (1400,700,0)(you)\n[3000,900](3000,200,0)Other (3200,500,0)line\n[5120,400](5120,100,0)La(5220,300,0)te' },
+  })
+  assert.deepEqual(lyrics.lines[0], { timeMs: 1000, text: 'Hi (you)', translation: '你好', words: [
+    { startMs: 1000, durationMs: 400, text: 'Hi ' },
+    { startMs: 1400, durationMs: 700, text: '(you)' },
+  ] })
+  assert.equal(lyrics.lines[1].words, undefined)
+  assert.equal(lyrics.lines[2].words, undefined)
+  assert.deepEqual(parseYrcLines('[1000,800](1300,100,0)你(1000,100,0)好').lines, [{ timeMs: 1000, text: '你好' }])
 })

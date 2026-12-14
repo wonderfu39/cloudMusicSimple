@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { AudioLines, Heart, ListPlus, Play } from 'lucide-vue-next'
 import CoverArt from './CoverArt.vue'
+import { CoverCache } from './cover-cache'
+import { trackRowHeight as rowHeight } from './library-position'
 import { likeFeedback } from './player-feedback'
 import { useMusic } from './store'
 import type { Song } from '../shared/music'
@@ -9,7 +11,7 @@ import type { Song } from '../shared/music'
 const props = defineProps<{ songs: Song[] }>()
 const store = useMusic()
 const area = ref<HTMLElement>()
-const rowHeight = 66
+defineExpose({ updateRange })
 const virtual = computed(() => props.songs.length > 14)
 const first = ref(0)
 const last = ref(19)
@@ -22,40 +24,58 @@ let viewport: HTMLElement | null | undefined
 let observer: ResizeObserver | undefined
 let frame = 0
 let previousScroll = 0
+const covers = window.desktopWindow?.usesCustomTitleBar === false ? new CoverCache() : undefined
+let geometry: { top: number; height: number } | undefined
 
-function updateRange() {
+function updateRange(measure = true) {
   if (!area.value || !viewport || !virtual.value) return
-  const bounds = viewport.getBoundingClientRect()
-  const offset = area.value.getBoundingClientRect().top
-  const delta = viewport.scrollTop - previousScroll
-  previousScroll = viewport.scrollTop
+  const y = viewport.scrollTop
+  // The header and viewport change on resize or navigation. During a fling only scrollTop moves.
+  if (!geometry || measure || !covers) {
+    const bounds = viewport.getBoundingClientRect()
+    geometry = { top: y + area.value.getBoundingClientRect().top - bounds.top, height: bounds.height }
+  }
+  const top = y - geometry.top
+  const delta = y - previousScroll
+  previousScroll = y
   // Keep the first trackpad delta covered in either direction. Allow four frames
   // to fetch and decode upcoming covers, capped so a scrollbar jump stays cheap.
   const ahead = Math.min(16, Math.ceil(Math.abs(delta) * 4 / rowHeight))
   const before = Math.max(6, 3 + (delta < 0 ? ahead : 0))
   const after = Math.max(6, 3 + (delta > 0 ? ahead : 0))
-  first.value = Math.max(0, Math.min(props.songs.length, Math.floor((bounds.top - offset) / rowHeight) - before))
-  last.value = Math.max(first.value, Math.min(props.songs.length, Math.ceil((bounds.bottom - offset) / rowHeight) + after))
+  first.value = Math.max(0, Math.min(props.songs.length, Math.floor(top / rowHeight) - before))
+  last.value = Math.max(first.value, Math.min(props.songs.length, Math.ceil((top + geometry.height) / rowHeight) + after))
+  if (!document.hidden && !store.preferences.performanceMode) covers?.prefetch(props.songs, first.value, last.value, delta)
 }
 
 function onScroll() {
   if (frame) return
-  frame = requestAnimationFrame(() => { frame = 0; updateRange() })
+  frame = requestAnimationFrame(() => { frame = 0; updateRange(false) })
+}
+
+function resetCovers() {
+  covers?.clear()
+  updateRange()
 }
 
 onMounted(() => {
   viewport = area.value?.closest('main')
   if (!viewport || !area.value) return
   viewport.addEventListener('scroll', onScroll, { passive: true })
-  observer = new ResizeObserver(onScroll)
+  observer = new ResizeObserver(() => { geometry = undefined; onScroll() })
   observer.observe(viewport)
   observer.observe(area.value)
+  const page = area.value.closest('.music-page')
+  if (page) observer.observe(page)
+  if (covers) document.addEventListener('visibilitychange', resetCovers)
   updateRange()
 })
-watch(() => props.songs, updateRange, { flush: 'post' })
+watch([() => props.songs, () => store.preferences.performanceMode], resetCovers, { flush: 'post' })
 onBeforeUnmount(() => {
   viewport?.removeEventListener('scroll', onScroll)
   observer?.disconnect()
+  document.removeEventListener('visibilitychange', resetCovers)
+  covers?.clear()
   cancelAnimationFrame(frame)
 })
 

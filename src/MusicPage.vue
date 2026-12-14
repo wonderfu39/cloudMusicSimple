@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { Bookmark, BookmarkCheck, Disc3, Heart, ListMusic, LoaderCircle, Play, RotateCcw, Search } from 'lucide-vue-next'
 import CoverArt from './CoverArt.vue'
 import TrackList from './TrackList.vue'
+import { useLibraryNavigation } from './library-navigation'
 import { ApiError } from './api'
 import { mark, markPageSettled } from './startup-trace'
 import { useMusic } from './store'
@@ -66,7 +67,8 @@ async function load(force = false) {
   }
 }
 
-watch(() => route.fullPath, () => { document.getElementById('main')?.scrollTo(0, 0) })
+const tracks = ref<InstanceType<typeof TrackList>>()
+useLibraryNavigation(store, () => data.value?.songs, () => tracks.value?.updateRange())
 watch([target, () => store.authenticated, () => store.likesRevision], () => void load(), { immediate: true })
 onBeforeUnmount(() => { request++ })
 
@@ -131,7 +133,7 @@ function togglePlaylistSubscription() {
       <template v-else>
         <div v-if="failure" class="notice" role="status">刷新失败，正在显示上次加载的内容{{ failure }}</div>
         <div v-if="result.incomplete" class="notice" role="status">当前已加载 {{ result.songs.length }} 首{{ result.total !== undefined ? '，共 ' + result.total + ' 首' : '' }}，网易云返回的列表可能不完整</div>
-        <TrackList v-if="result.songs.length" :songs="result.songs" />
+        <TrackList v-if="result.songs.length" ref="tracks" :songs="result.songs" />
         <div v-else class="empty-state glass">
           <Search v-if="page === 'search'" :size="24" /><ListMusic v-else :size="24" />
           <strong>{{ page === 'search' ? (query ? '没有找到匹配的歌曲' : '搜索你想听的歌') : '列表暂时没有曲目' }}</strong>

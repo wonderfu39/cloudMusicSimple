@@ -4,7 +4,11 @@ import { backgroundContentType, backgroundFile, type BackgroundImage } from './b
 import { CommunityMusic } from './community.ts'
 import type { PlaybackListener } from './network-player.ts'
 import { libraryCache } from './library-cache.ts'
-import { setSessionProtector } from './session-file.ts'
+import { changeVolume, defaultVolume, type PlayerVolume } from '../shared/player-volume.ts'
+import { dataDirectory } from './data-directory.ts'
+import { ListeningSession } from './listening-session.ts'
+import { MacLoginFile, setSessionProtector } from './session-file.ts'
+import type { SessionProtector } from './credential-store.ts'
 import { ServiceError } from './player.ts'
 import { mergeSettings, settingsFile, type Settings } from './settings-file.ts'
 
@@ -18,24 +22,76 @@ export function setPlayerPort(port: number) {
   playerOrigin = `http://${playerHost}:${port}`
 }
 // The desktop server owns the only cache instance, so a browser test build cannot write the user's library.
-const community = new CommunityMusic(libraryCache)
+const listening = process.platform === 'darwin' && process.versions.electron ? new ListeningSession(dataDirectory) : undefined
+const community = new CommunityMusic(libraryCache, listening)
+
+/** Only the trusted desktop main window reads the local history, never a loopback route. */
+export async function recentTracks(clear = false) {
+  if (clear) await listening?.clearHistory()
+  return listening?.history() ?? []
+}
+
+export async function savePlayback() {
+  if (saveVolumeTimer) {
+    clearTimeout(saveVolumeTimer)
+    await persistSettings({ volume }).catch(() => undefined)
+  }
+  await community.savePlayback()
+  await settingsWrite.catch(() => undefined)
+}
 let liveOperation: Promise<unknown> = Promise.resolve()
 let currentSettings: Settings = { playMode: 'loop' }
 let settingsWrite: Promise<void> = Promise.resolve()
+let volume: PlayerVolume = defaultVolume
+let saveVolumeTimer: ReturnType<typeof setTimeout> | undefined
 const settingsReady = settingsFile.load().then(settings => {
   currentSettings = settings
+  if (process.platform === 'darwin' && settings.volume) {
+    volume = settings.volume
+    void community.setVolume(volume.muted ? 0 : volume.level)?.catch(() => undefined)
+  }
   community.setPlayMode(settings.playMode)
   // Restore the preferred stream level before any playback request can resolve a URL.
   void community.setSoundQuality(settings.preferences?.soundQuality ?? defaultSoundQuality)
 }).catch(() => undefined)
+
+let performanceChanged: ((solid: boolean) => void) | undefined
+/** Keep the menu-bar material in sync even when the main window has been released. */
+export function onPerformanceMode(listener?: (solid: boolean) => void) {
+  performanceChanged = listener
+  void settingsReady.then(() => performanceChanged?.(currentSettings.preferences?.performanceMode ?? false))
+}
 
 function persistSettings(patch: Partial<Settings>) {
   const work = settingsWrite.catch(() => undefined).then(async () => {
     const next = mergeSettings(currentSettings, patch)
     await settingsFile.save(next)
     currentSettings = next
+    if (patch.preferences) performanceChanged?.(patch.preferences.performanceMode)
   })
   settingsWrite = work
+  return work
+}
+
+/** Both native and web controls share a single gain. Write to disk only after the slider settles. */
+export async function playerVolume(change?: number | 'mute') {
+  await settingsReady
+  if (change !== undefined) {
+    volume = changeVolume(volume, change)
+    clearTimeout(saveVolumeTimer)
+    saveVolumeTimer = setTimeout(() => {
+      saveVolumeTimer = undefined
+      void persistSettings({ volume }).catch(() => undefined)
+    }, 350)
+    await community.setVolume(volume.muted ? 0 : volume.level)?.catch(() => undefined)
+  }
+  return volume
+}
+
+/** Route media keys through the same queue as in-window actions. */
+export function controlPlayback(action: PlayerAction, snapshot = true) {
+  const work = liveOperation.then(() => community.act(action, snapshot))
+  liveOperation = work.catch(() => undefined)
   return work
 }
 
@@ -76,6 +132,15 @@ export async function warmupSession() {
 
 // The desktop build hands over the native credential store; the Node server keeps DPAPI.
 export { setSessionProtector }
+
+/** Main-process only. No HTTP route can opt into or retrieve Keychain data. */
+export function enableMacLogin(store: SessionProtector) {
+  community.useMacLogin(new MacLoginFile(store))
+}
+
+export function rememberLogin(enabled?: boolean) {
+  return community.rememberLogin(enabled)
+}
 
 /** Let the Electron main process share one playback sampler across all renderer windows. */
 export async function samplePlayback(queueVersion: string | null) {
@@ -181,6 +246,10 @@ export async function readAction(req: IncomingMessage): Promise<PlayerAction> {
       if (action.ids.length > maxIds) throw new ServiceError(413, 'INVALID_INPUT', `列表太大，一次最多播放 ${maxIds} 首`)
       if (action.start !== undefined && (action.type === 'enqueue' || !isId(action.start))) break
       return action
+    case 'move':
+      if ([action.from, action.to].every(index => Number.isInteger(index) && index >= 0 && index < maxIds) &&
+          typeof action.queueVersion === 'string' && action.queueVersion.length > 0 && action.queueVersion.length <= 64) return action
+      break
     case 'select':
       if (Number.isInteger(action.index) && action.index >= 0 && action.index < maxIds) return action
       break
@@ -266,9 +335,7 @@ async function route(req: IncomingMessage): Promise<unknown> {
       if (!snapshot && action.type !== 'seek') {
         throw new ServiceError(400, 'INVALID_INPUT', '此接口仅用于进度控制')
       }
-      const work = liveOperation.then(() => community.act(action, snapshot))
-      liveOperation = work.catch(() => undefined)
-      const result = await work
+      const result = await controlPlayback(action, snapshot)
       if (action.type === 'mode') persistMode(action.mode)
       return result
     }

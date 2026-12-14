@@ -1,13 +1,25 @@
 import { safeStorage } from 'electron'
 import type { SessionProtector } from '../server/credential-store.ts'
 
-/**
- * The native Windows credential store, reachable from the main process.
- * macOS keeps its key in the Keychain, and an ad-hoc signed build is asked
- * for permission again after every update, so only Windows uses this store.
- */
+/** Defer Keychain access until a user opts in or an encrypted login exists.
+ * A locked Keychain must never prevent the rest of the app from starting. */
 export async function safeStorageProtector(): Promise<SessionProtector | undefined> {
-  if (process.platform !== 'win32') return undefined
+  if (process.platform === 'darwin') {
+    const requireStore = async () => {
+      const store = await availableStore()
+      if (!store) throw new Error('Keychain unavailable')
+      return store
+    }
+    return {
+      format: 'safeStorage',
+      async protect(plain) { return (await requireStore()).protect(plain) },
+      async unprotect(cipher) { return (await requireStore()).unprotect(cipher) },
+    }
+  }
+  if (process.platform === 'win32') return availableStore()
+}
+
+async function availableStore(): Promise<SessionProtector | undefined> {
   // The asynchronous API replaces the synchronous one in Electron 46.
   if (typeof safeStorage.isAsyncEncryptionAvailable === 'function') {
     if (await safeStorage.isAsyncEncryptionAvailable()) {

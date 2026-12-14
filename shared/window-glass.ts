@@ -32,6 +32,7 @@ export interface OverlayGlassBounds {
   height: number
   radius: number
   detail?: boolean
+  opacity?: number
   lightInk?: boolean
   scale?: number
   pivot?: number

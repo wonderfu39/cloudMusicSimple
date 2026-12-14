@@ -5,6 +5,7 @@ import App from './App.vue'
 import { prefersReducedMotion } from '../shared/music'
 import { observePerformance, mark } from './startup-trace'
 import { useMusic } from './store'
+import { libraryReady } from './library-navigation'
 import './style.css'
 
 mark('app-created')
@@ -29,6 +30,7 @@ const router = createRouter({
 
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 router.beforeResolve((to, from) => {
+  if (!from.name && libraryReady) return libraryReady
   const switchesPlaybackPage = (to.name === 'now-playing') !== (from.name === 'now-playing')
   // A root snapshot misses the album thumbnail in the Mac player's separate NSPanel.
   if (switchesPlaybackPage && window.desktopWindow?.usesCustomTitleBar === false) return

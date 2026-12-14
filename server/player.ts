@@ -77,6 +77,21 @@ export class PlayOrder {
     this.reindex()
   }
 
+  /** Rebase indices, including duplicate songs, without reshuffling the already chosen sequence. */
+  move(current: number, from: number, to: number) {
+    const remap = (index: number) => {
+      if (index === from) return to
+      if (index > from && index <= to) return index - 1
+      if (index < from && index >= to) return index + 1
+      return index
+    }
+    if (this.mode === 'shuffle') {
+      this.order = this.order.map(remap)
+      this.reindex()
+    }
+    return remap(current)
+  }
+
   setMode(mode: PlayMode, currentIndex: number) {
     this.mode = mode
     this.order = []

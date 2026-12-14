@@ -199,7 +199,8 @@ function cachedArtwork(value: unknown): Artwork | undefined {
   return typeof url === 'string' ? { url } : {}
 }
 
-function parseCachedSong(value: unknown): Song | undefined {
+/** Rebuild only the public song metadata allowed in local snapshots. */
+export function parseCachedSong(value: unknown): Song | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return
   const song = value as Record<keyof Song, unknown>
   if (typeof song.id !== 'string' || !cachedId.test(song.id)) return
@@ -288,7 +289,15 @@ export interface PlaylistRecommendations {
   highQuality: Playlist[]
 }
 
+export interface LyricWord {
+  startMs: number
+  durationMs: number
+  text: string
+}
+
 export interface LyricLine {
+  /** Absolute source timestamps. Absent when the provider only supplied a line. */
+  words?: LyricWord[]
   timeMs?: number
   text: string
   /** Upstream translation matched to this line's playback time. */
@@ -328,6 +337,9 @@ export function normalizeChorus(value: unknown): SongChorus {
   }
   return { segments }
 }
+
+/** Only this status crosses the macOS account IPC bridge. */
+export type LoginMemory = 'off' | 'saved' | 'locked'
 
 export interface Session {
   status: 'signed-out' | 'authorizing' | 'ready' | 'expired'
@@ -382,6 +394,7 @@ export type PlayerAction =
   | { type: 'play' | 'play-all'; ids: string[]; start?: string }
   | { type: 'enqueue'; ids: string[] }
   | { type: 'select'; index: number }
+  | { type: 'move'; from: number; to: number; queueVersion: string }
   | { type: 'seek'; position: number }
   | { type: 'mode'; mode: PlayMode }
   | { type: 'heart' }

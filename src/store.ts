@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef } from 'vue'
 import { emptyPlayback, maxBackgroundBytes, mergePlaybackSnapshot, needsPlaybackQueue, playbackPosition, type LibraryCache, type Lyrics, type Playback, type PlaybackPoll, type PlaybackSnapshot, type PlayerAction, type Playlist, type PlaylistDetail, type PlaylistRecommendations, type Preferences, type Session, type Song, type SongChorus, type SoundQuality, type TrackList } from '../shared/music'
+import { forgetLibrary } from './library-navigation'
 import { PlaybackActions, type PlaybackAction } from './playback-actions'
 import { ApiError, api, readPlaybackState } from './api'
 import { PageCache } from './page-cache'
@@ -17,6 +18,9 @@ export const useMusic = defineStore('music', () => {
   const playback = shallowRef<Playback & { queueVersion?: string }>(emptyPlayback())
   const pendingSong = shallowRef<Song | null>(null)
   const playbackClock = ref(Date.now())
+  // AppKit can hide the window while Chromium still reports a visible document.
+  // Use the same visibility decision for playback samples and karaoke animations.
+  const playbackVisible = ref(false)
   const position = computed(() => playbackPosition(playback.value, playbackClock.value, Boolean(pendingSong.value)))
   const playlists = ref<Playlist[]>([])
   // Recommendation and detail responses can be older than a local subscription change.
@@ -65,7 +69,8 @@ export const useMusic = defineStore('music', () => {
   const lyricPages = new PageCache<Lyrics>({
     maxEntries: 48,
     maxWeight: 20_000,
-    weightOf: lyrics => lyrics.lines.length,
+    // Count word timing records too, so large karaoke transcripts cannot evict the whole library.
+    weightOf: lyrics => lyrics.lines.reduce((weight, line) => weight + 1 + (line.words?.length ?? 0), 0),
   })
   const chorusPages = new PageCache<SongChorus>({
     maxEntries: 64,
@@ -145,6 +150,7 @@ export const useMusic = defineStore('music', () => {
   }
 
   function expire() {
+    forgetLibrary()
     revision++
     actions.clear()
     playerBusy.value = false
@@ -391,6 +397,7 @@ export const useMusic = defineStore('music', () => {
 
   /** Electron windows share the main-process sampler; browser mode keeps the HTTP fallback. */
   function syncDesktopPlayback(visible: boolean) {
+    playbackVisible.value = visible
     const desktop = window.desktopPlayback
     if (!desktop) return false
     desktop.setVisible(visible)
@@ -408,6 +415,7 @@ export const useMusic = defineStore('music', () => {
   }
 
   function disconnectDesktopPlayback() {
+    playbackVisible.value = false
     unsubscribeDesktopPlayback?.()
     unsubscribeDesktopPlayback = undefined
     window.desktopPlayback?.setVisible(false)
@@ -592,7 +600,7 @@ export const useMusic = defineStore('music', () => {
   }
 
   return {
-    preferences, session, playback, pendingSong, position, tickPlayback, currentSongId, playingSongId, playlists, playerError, accountError, libraryError,
+    preferences, session, playback, playbackVisible, pendingSong, position, tickPlayback, currentSongId, playingSongId, playlists, playerError, accountError, libraryError,
     playlistSubscriptions, pendingPlaylistIds, playlistError, isPlaylistSubscribed, setPlaylistSubscribed,
     liked, likeError, likesRevision, playerBusy, accountBusy, authenticated, needsAuthorization, expire, setPreference, setSoundQuality, loadPreferences,
     readPage, loadPage, readDiscoverPlaylists, loadDiscoverPlaylists, loadLyrics, loadChorus, loadPlaylists, loadLikes, setLiked, refreshSession, connect, disconnect, readPlayback, syncDesktopPlayback, disconnectDesktopPlayback, act, startHeart, seekTo,

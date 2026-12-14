@@ -1,4 +1,5 @@
-import type { DesktopLyricsState, PlaybackPoll, PlaybackSnapshot } from '../shared/music'
+import type { LoginMemory, DesktopLyricsState, PlaybackPoll, PlaybackSnapshot, Song } from '../shared/music'
+import type { PlayerVolume } from '../shared/player-volume'
 import type { OverlayKind, OverlayGlassBounds, GlassLayout } from '../shared/window-glass'
 
 export interface DesktopWindowState {
@@ -17,11 +18,17 @@ declare global {
       toggleMaximize(): void
       close(): void
       getState(): Promise<DesktopWindowState>
+      rememberLogin?(enabled?: boolean): Promise<LoginMemory>
+      readLibrary?(): Promise<string>
+      saveLibrary?(snapshot: string): void
       positionOverlay(kind: OverlayKind, bounds: OverlayGlassBounds | null): Promise<boolean>
       setGlass(layout: GlassLayout | null): Promise<boolean>
       onStateChanged(listener: (state: DesktopWindowState) => void): () => void
     }
     desktopPlayback?: {
+      volume?(change?: number | 'mute'): Promise<PlayerVolume>
+      onVolumeChanged?(listener: (volume: PlayerVolume) => void): () => void
+      recent?(clear?: boolean): Promise<Song[]>
       getSnapshot(): Promise<PlaybackSnapshot>
       setVisible(visible: boolean): void
       setPendingSong(id: string | null): void

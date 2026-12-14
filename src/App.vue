@@ -5,6 +5,8 @@ import { CalendarDays, ChevronDown, CircleUserRound, Compass, Heart, HeartPulse,
 // The interface logo is a small copy; the full size icon stays in the installer and the tray.
 import appIcon from '../assets/brand-logo.png'
 import PlayerBar from './PlayerBar.vue'
+import LoginMemorySetting from './LoginMemorySetting.vue'
+import CoverBackdrop from './CoverBackdrop.vue'
 import SidebarPlaylists from './SidebarPlaylists.vue'
 import TitleBar from './TitleBar.vue'
 import type { DesktopWindowState } from './desktop-window'
@@ -45,15 +47,17 @@ const veil = computed(() => Math.min(80, Math.max(0, store.preferences.backgroun
 const label = computed(() => store.session.profile?.name ?? '网易云账号')
 const heartLabel = computed(() => store.playback.heart ? '心动模式 on' : '心动模式')
 const immersive = computed(() => route.name === 'now-playing')
+const backdrop = computed(() => {
+  const url = (store.pendingSong ?? store.playback.song)?.artwork?.url
+  return immersive.value && url ? coverBackdrop(url) : ''
+})
+const blendArtwork = computed(() => Boolean(macWindow) && immersive.value && !store.preferences.performanceMode)
 const shellStyle = computed(() => {
-  const cover = store.pendingSong ?? store.playback.song
-  // Blur the downscaled CDN variant; the now-playing art element keeps the full-resolution URL.
-  const backdrop = immersive.value && cover?.artwork?.url ? coverBackdrop(cover.artwork.url) : ''
   return {
     '--window-radius': macWindowState.value ? `${macWindowState.value.windowCornerRadius}px` : undefined,
     '--app-background': immersive.value ? 'none' : store.background ? `url("${store.background}") center / cover no-repeat` : 'none',
     '--app-veil': immersive.value ? 'none' : store.background && veil.value > 0 ? `linear-gradient(rgba(255, 255, 255, ${veil.value}), rgba(255, 255, 255, ${veil.value}))` : 'none',
-    '--cover-image': backdrop ? `url("${backdrop}")` : 'none',
+    '--cover-image': !blendArtwork.value && backdrop.value ? `url("${backdrop.value}")` : 'none',
   }
 })
 const clock = ref(Date.now())
@@ -143,12 +147,32 @@ function outside(event: PointerEvent) {
   if (target instanceof Node && !accountPanel.value?.contains(target) && !accountButton.value?.contains(target)) accountOpen.value = false
 }
 
-function onKey(event: KeyboardEvent) {
-  if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
+async function onKey(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || searchComposing.value) return
+  if (event.key === 'Escape') {
     if (accountOpen.value) accountButton.value?.focus()
     accountOpen.value = false
     navOpen.value = false
+    return
   }
+  if (!macWindow || event.altKey || event.ctrlKey) return
+  if (event.metaKey && event.key.toLowerCase() === 'f' && !event.shiftKey) {
+    event.preventDefault()
+    if (event.repeat) return
+    accountOpen.value = navOpen.value = false
+    if (immersive.value) await router.push({ name: 'search' })
+    await nextTick()
+    searchInput.value?.select()
+    return
+  }
+
+  // Preserve Space activation in native form fields, keyboard-focused buttons and overlay menus.
+  if (event.code !== 'Space' || event.metaKey || accountOpen.value || navOpen.value ||
+      !(event.target instanceof HTMLElement) || event.target.isContentEditable ||
+      event.target.closest('input,textarea,select,button,a,[role="button"],[role="slider"],[role="listbox"],[role="dialog"]')) return
+  if (!store.authenticated || !store.playback.song) return
+  event.preventDefault()
+  if (!event.repeat && !store.playerBusy) void store.act({ type: event.shiftKey ? 'previous' : store.playback.playing ? 'pause' : 'resume' })
 }
 
 watch(() => route.fullPath, () => {
@@ -343,6 +367,7 @@ onBeforeUnmount(() => {
   <div ref="shell" class="app-shell" :class="{ booting, 'glass-fade': glassFade, 'native-glass': nativeGlassReady && nativeGlassEnabled, 'performance-mode': store.preferences.performanceMode, 'desktop-shell': usesCustomTitleBar, 'mac-shell': macWindow, 'native-full-screen': macWindowState?.fullScreen, 'now-playing-route': immersive, 'sidebar-collapsed': store.preferences.sidebarCollapsed }" :data-ink="immersive ? (store.preferences.performanceMode ? 'dark' : 'light') : undefined" :style="shellStyle">
     <div v-if="nativeGlassReady && nativeGlassEnabled" class="glass-wallpaper" aria-hidden="true"></div>
     <TitleBar v-if="usesCustomTitleBar" />
+    <CoverBackdrop v-if="blendArtwork" :src="backdrop" />
     <div v-if="navOpen && !immersive" class="nav-scrim" @click="navOpen = false"></div>
     <div v-if="navOpen && nativeGlassEnabled" ref="drawerAnchor" class="sidebar nav-open drawer-anchor" aria-hidden="true"></div>
     <Teleport :to="drawerTarget || 'body'" :disabled="!drawerTarget">
@@ -407,6 +432,7 @@ onBeforeUnmount(() => {
           </button>
           <button v-else class="secondary-button" :disabled="store.accountBusy" @click="store.disconnect">退出登录</button>
           <p v-if="store.accountError" class="account-error" role="alert">{{ store.accountError }}</p>
+          <LoginMemorySetting v-if="macWindow?.rememberLogin" :connected="store.session.status === 'ready'" />
           <label class="setting performance-setting">
             <span><span id="performance-label">性能模式</span><small id="performance-description">关闭毛玻璃、背景模糊与动态效果</small></span>
             <input type="checkbox" role="switch" aria-labelledby="performance-label" aria-describedby="performance-description"
@@ -428,6 +454,6 @@ onBeforeUnmount(() => {
       </header>
       <main id="main" tabindex="0" @scroll.passive="updateScrolledBackdrop"><RouterView @request-login="openLogin" /></main>
     </div>
-    <PlayerBar :native-player="nativePlayerEnabled" :detail="Boolean(macWindow) && immersive" @player-interaction="accountOpen = false; navOpen = false" />
+    <PlayerBar :fullscreen="macWindowState?.fullScreen" :native-player="nativePlayerEnabled" :detail="Boolean(macWindow) && immersive" @player-interaction="accountOpen = false; navOpen = false" />
   </div>
 </template>

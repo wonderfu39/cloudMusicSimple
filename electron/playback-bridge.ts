@@ -14,6 +14,7 @@ interface Scheduler {
 interface PlaybackBridgeOptions {
   sample(queueVersion: string | null): Promise<PlaybackPoll>
   send(subscriberId: number, snapshot: PlaybackPoll): void
+  onSnapshot?(snapshot: PlaybackSnapshot): void
   scheduler?: Scheduler
 }
 
@@ -54,6 +55,7 @@ export class PlaybackBridge {
   publish(snapshot: PlaybackPoll) {
     if (this.closed) return
     this.snapshot = mergePlaybackSnapshot(this.snapshot, snapshot)
+    this.options.onSnapshot?.(this.snapshot)
     const lean = playbackPollFor(this.snapshot, this.snapshot.queueVersion)
     for (const [id, subscriber] of this.subscribers) {
       if (!subscriber.visible) continue

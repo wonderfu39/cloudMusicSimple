@@ -1,10 +1,11 @@
 import { defaultSoundQuality, normalizeChorus, type PlayerAction, type PlayMode, type Playlist, type PlaylistDetail, type PlaylistRecommendations, type Session, type Song, type SoundQuality, type TrackList } from '../shared/music.ts'
 import { normalizeLyrics } from '../shared/lyrics.ts'
 import { callNeteaseEndpoint, type NeteaseResult } from './netease-client.ts'
+import type { ListeningSession } from './listening-session.ts'
 import type { LibraryCacheStore } from './library-cache.ts'
 import { NetworkPlayer, type PlaybackListener, type SoundSource } from './network-player.ts'
 import { ServiceError } from './player.ts'
-import { communitySessionFile } from './session-file.ts'
+import { communitySessionFile, type MacLoginFile } from './session-file.ts'
 
 type Json = Record<string, unknown>
 type Result = NeteaseResult
@@ -112,6 +113,7 @@ export class CommunityMusic {
   private checking?: Promise<Session>
   private issuing?: Promise<Session>
   private generation = 0
+  private macLogin?: MacLoginFile
   private restoring?: Promise<void>
   private saving: Promise<unknown> = Promise.resolve()
   private catalog = new Map<string, Song>()
@@ -128,8 +130,11 @@ export class CommunityMusic {
    */
   private readonly cache?: LibraryCacheStore
 
-  constructor(cache?: LibraryCacheStore) {
+  private readonly listening?: ListeningSession
+
+  constructor(cache?: LibraryCacheStore, listening?: ListeningSession) {
     this.cache = cache
+    this.listening = listening
     this.player.setExtender(() => this.extendHeart())
   }
 
@@ -173,9 +178,32 @@ export class CommunityMusic {
     }
   }
 
+  /** Only the packaged Mac main process installs this store, before startup validation. */
+  useMacLogin(file: MacLoginFile) {
+    if (this.restoring) throw new Error('Session already initialized')
+    this.macLogin = file
+  }
+
   private async restore() {
-    this.restoring ??= communitySessionFile.load().then(cookie => { this.cookie = cookie })
+    this.restoring ??= (this.macLogin ?? communitySessionFile).load().then(cookie => { this.cookie = cookie })
     await this.restoring
+  }
+
+  /** Never hand a cookie to the renderer. Serialize consent with QR sign-in and logout. */
+  async rememberLogin(enabled?: boolean) {
+    const file = this.macLogin
+    if (!file) throw new Error('Login storage unavailable')
+    await this.restore()
+    if (enabled === undefined) await this.saving
+    else {
+      const generation = this.generation
+      await this.writeLogin(async () => {
+        if (!enabled) return file.clear()
+        if (!this.account || !this.cookie || generation !== this.generation) throw new Error('Sign in required')
+        await file.remember(this.cookie)
+      })
+    }
+    return file.state
   }
 
   private async profile() {
@@ -187,26 +215,53 @@ export class CommunityMusic {
       const id = idOf(profile.userId ?? record(info.account).id)
       if (!id) { await this.clearSession(true); throw errorFor(401) }
       // A cached library belongs to one account; another account's data must never be shown.
-      if (this.account && this.account.id !== id) this.forgetLibrary()
+      const changed = this.account?.id !== id
+      if (this.account && changed) {
+        this.forgetLibrary()
+        this.catalog.clear()
+        this.heart = undefined
+        this.player.reset()
+        void this.listening?.clear()
+      }
       this.account = {
         id, checkedAt: Date.now(), profile: {
           name: string(profile.nickname) ?? '网易云账号', avatar: mediaUrl(profile.avatarUrl),
         },
       }
+      if (changed && this.listening) {
+        const saved = await this.listening.open(id)
+        if (generation !== this.generation || this.account?.id !== id) throw errorFor(401)
+        if (saved) {
+          this.rememberSongs(saved.queue)
+          this.player.restore(saved)
+        }
+      }
     }
     return this.account
   }
 
-  private updateSavedSession(cookie?: string) {
-    const operation = this.saving.then(() => cookie ? communitySessionFile.save(cookie) : communitySessionFile.clear())
+  private writeLogin(write: () => Promise<void>) {
+    const operation = this.saving.then(write)
     this.saving = operation.catch(() => undefined)
     return operation
+  }
+
+  private updateSavedSession(cookie?: string) {
+    return this.writeLogin(async () => {
+      // macOS requires a separate explicit opt-in after a successful QR login.
+      if (this.macLogin) {
+        if (!cookie || this.macLogin.state !== 'off') await this.macLogin.clear()
+        return
+      }
+      return cookie ? communitySessionFile.save(cookie) : communitySessionFile.clear()
+    })
   }
 
   private resetSession(expired: boolean) {
     ++this.generation
     // Signing out (or losing the session) makes the cached library unusable for the next launch.
     this.forgetLibrary()
+    void this.listening?.clear()
     this.cookie = ''
     this.account = undefined
     this.qr = undefined
@@ -306,6 +361,7 @@ export class CommunityMusic {
     try { await this.updateSavedSession() }
     catch { throw new ServiceError(500, 'SESSION_STORE', '无法删除本机的登录记录，请重试') }
     this.resetSession(false)
+    await this.listening?.flush()
     return { status: 'signed-out' }
   }
 
@@ -518,6 +574,7 @@ export class CommunityMusic {
     return normalizeChorus(await this.data('song_chorus', { id }))
   }
 
+  setVolume(level: number) { return this.player.setVolume(level) }
   setPlayMode(mode: PlayMode) { this.player.setPlayMode(mode) }
 
   /** Apply a preferred stream level; reload the current track when the choice actually changes. */
@@ -601,7 +658,19 @@ export class CommunityMusic {
   }
 
   playback(queueVersion: string | null) { return this.player.poll(queueVersion) }
-  setPlaybackListener(listener?: PlaybackListener) { this.player.setPlaybackListener(listener) }
+  setPlaybackListener(listener?: PlaybackListener) {
+    this.player.setPlaybackListener(state => {
+      this.listening?.remember(state)
+      listener?.(state)
+    })
+  }
+  async savePlayback() {
+    await this.saving
+    // Capture the real position once at orderly quit, including when every window was hidden.
+    if (!this.listening) return
+    if (this.account) this.listening.remember(await this.player.read())
+    await this.listening.flush()
+  }
   async act(action: PlayerAction, snapshot: boolean) {
     if (action.type === 'heart') return this.startHeart(snapshot)
     if (action.type === 'play' || action.type === 'play-all' || action.type === 'enqueue') await this.ensureTracks(action.ids)

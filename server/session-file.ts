@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import type { LoginMemory } from '../shared/music.ts'
 import { dataDirectory } from './data-directory.ts'
 import { dpapiProtector, type SessionProtector } from './credential-store.ts'
 
@@ -82,11 +83,16 @@ async function saveCookie(cookie: string) {
     catch { /* This store is unavailable on this platform. */ }
   }
   if (!copies.length) throw new Error('No credential store is available')
-  const temporary = file + '.' + process.pid + '.tmp'
+  await writeEnvelope(file, copies)
+}
+
+/** A failed encryption or interrupted write must leave the previous login intact. */
+async function writeEnvelope(path: string, copies: StoredCopy[]) {
+  const temporary = path + '.' + process.pid + '.tmp'
   try {
-    await mkdir(dirname(file), { recursive: true })
+    await mkdir(dirname(path), { recursive: true })
     await writeFile(temporary, JSON.stringify({ copies }), { mode: 0o600 })
-    await rename(temporary, file)
+    await rename(temporary, path)
   } finally {
     await rm(temporary, { force: true }).catch(() => undefined)
   }
@@ -96,4 +102,49 @@ export const communitySessionFile = {
   load: readCookie,
   save: saveCookie,
   clear() { return rm(file, { force: true }) },
+}
+/**
+ * The encrypted file is the opt-in for this account. A new QR login never
+ * inherits the previous account's consent. The browser and Windows session
+ * stores cannot read or replace this file.
+ */
+export class MacLoginFile {
+  private path: string
+  private store: SessionProtector
+  state: LoginMemory = 'off'
+
+  constructor(store: SessionProtector, directory = dataDirectory) {
+    if (store.format !== 'safeStorage') throw new Error('macOS requires safeStorage')
+    this.store = store
+    this.path = join(directory, 'mac-login.dat')
+  }
+
+  async load() {
+    try {
+      const envelope = parseEnvelope(await readFile(this.path, 'ascii'))
+      const copy = envelope?.copies.find(item => item.format === 'safeStorage')
+      if (!copy) throw new Error('Invalid login')
+      const cookie = await this.store.unprotect(copy.data)
+      if (!cookie) throw new Error('Invalid login')
+      this.state = 'saved'
+      return cookie
+    } catch (error) {
+      // Do not delete the encrypted login on a transient Keychain permission error.
+      this.state = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'off' : 'locked'
+      return ''
+    }
+  }
+
+  async remember(cookie: string) {
+    if (!cookie) throw new Error('Sign in before saving a login')
+    const data = await this.store.protect(cookie)
+    if (!data) throw new Error('Encryption unavailable')
+    await writeEnvelope(this.path, [{ format: this.store.format, data }])
+    this.state = 'saved'
+  }
+
+  async clear() {
+    await rm(this.path, { force: true })
+    this.state = 'off'
+  }
 }

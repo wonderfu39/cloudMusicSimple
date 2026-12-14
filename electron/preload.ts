@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { DesktopLyricsState, PlaybackPoll, PlaybackSnapshot } from '../shared/music'
+import type { PlayerVolume } from '../shared/player-volume'
 import type { DesktopWindowState } from '../src/desktop-window'
 import type { OverlayKind, OverlayGlassBounds, GlassLayout } from '../shared/window-glass'
 
@@ -20,6 +21,11 @@ contextBridge.exposeInMainWorld('desktopWindow', {
   toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),
   close: () => ipcRenderer.send('window:close'),
   getState: () => ipcRenderer.invoke('window:get-state') as Promise<DesktopWindowState>,
+  ...(process.platform === 'darwin' ? {
+    rememberLogin: (enabled?: boolean) => ipcRenderer.invoke('window:remember-login', enabled),
+    readLibrary: () => ipcRenderer.invoke('window:library') as Promise<string>,
+    saveLibrary: (snapshot: string) => ipcRenderer.send('window:library', snapshot),
+  } : {}),
   positionOverlay: (kind: OverlayKind, bounds: OverlayGlassBounds | null) => ipcRenderer.invoke('window:position-overlay', kind, bounds) as Promise<boolean>,
   setGlass: (layout: GlassLayout | null) => ipcRenderer.invoke('window:set-glass', layout) as Promise<boolean>,
   onStateChanged: (listener: (state: DesktopWindowState) => void) => {
@@ -30,6 +36,15 @@ contextBridge.exposeInMainWorld('desktopWindow', {
 })
 
 contextBridge.exposeInMainWorld('desktopPlayback', {
+  ...(process.platform === 'darwin' ? {
+    volume: (change?: number | 'mute') => ipcRenderer.invoke('desktop-playback:volume', change) as Promise<PlayerVolume>,
+    onVolumeChanged: (listener: (volume: PlayerVolume) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, volume: PlayerVolume) => listener(volume)
+      ipcRenderer.on('desktop-playback:volume-changed', handler)
+      return () => ipcRenderer.removeListener('desktop-playback:volume-changed', handler)
+    },
+    recent: (clear = false) => ipcRenderer.invoke('desktop-playback:recent', clear),
+  } : {}),
   getSnapshot: () => ipcRenderer.invoke('desktop-playback:get-snapshot') as Promise<PlaybackSnapshot>,
   setVisible: (visible: boolean) => ipcRenderer.send('desktop-playback:set-visible', visible),
   setPendingSong: (id: string | null) => ipcRenderer.send('desktop-playback:pending', id),

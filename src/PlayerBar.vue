@@ -2,27 +2,65 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { bridgeCover, detailLeg, detailMotion, prepareCover, rememberCover, takeCover, visibleCover, type CoverEntry } from './detail-entry'
-import { AudioLines, Captions, Heart, ListMusic, LoaderCircle, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, X } from 'lucide-vue-next'
+import { AudioLines, Captions, Heart, ListMusic, LoaderCircle, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from 'lucide-vue-next'
+import { useFullscreenTransport } from './fullscreen-transport'
 import { useOverlayGlass } from './overlay-glass'
 import { likeFeedback, useMenuMotion } from './player-feedback'
 import CoverArt from './CoverArt.vue'
 import PlaybackQueue from './PlaybackQueue.vue'
 import { prefersReducedMotion, soundQualities, soundQualityLabels, type ChorusSegment, type PlayMode, type Song, type SoundQuality } from '../shared/music'
+import { usePlayerVolume } from './player-volume'
+import { activeLineIndex } from '../shared/lyrics'
+import type { Lyrics } from '../shared/music'
 import { useMusic } from './store'
 
-const props = defineProps<{ nativePlayer?: boolean, detail?: boolean }>()
+const props = defineProps<{ nativePlayer?: boolean, detail?: boolean, fullscreen?: boolean }>()
 const emit = defineEmits<{ playerInteraction: [] }>()
 const playerAnchor = ref<HTMLElement>()
 const footer = ref<HTMLElement>()
-const playerTarget = useOverlayGlass(computed(() => Boolean(props.nativePlayer)), playerAnchor, footer, () => {
-  qualityOpen.value = false
-  queueOpen.value = false
-}, 'player')
 const store = useMusic()
 const mac = window.desktopWindow?.usesCustomTitleBar === false
 const reduced = matchMedia('(prefers-reduced-motion: reduce)')
 const allowMotion = () => !prefersReducedMotion(store.preferences, reduced.matches)
 const queueOpen = ref(false)
+const playbackQueue = ref<InstanceType<typeof PlaybackQueue>>()
+function moveTrack(from: number, to: number, queueVersion: string) {
+  return store.act({ type: 'move', from, to, queueVersion })
+}
+const { available: volumeAvailable, level: volumeLevel, adjust: adjustVolume } = usePlayerVolume()
+const volumeOpen = ref(false)
+const volumeGroup = ref<HTMLElement>()
+const volumeButton = ref<HTMLButtonElement>()
+const volumeRange = ref<HTMLInputElement>()
+
+async function showVolume(open: boolean) {
+  queueOpen.value = qualityOpen.value = false
+  volumeOpen.value = open
+  await nextTick()
+  restoreControl(open ? volumeRange.value : volumeButton.value)
+}
+const recentReader = mac ? window.desktopPlayback?.recent : undefined
+const showRecent = ref(false)
+const recent = shallowRef<Song[]>([])
+const confirmingClear = ref(false)
+let recentRequest = 0
+
+async function refreshRecent(clear = false) {
+  const request = ++recentRequest
+  const tracks = await recentReader?.(clear).catch(() => [])
+  if (request === recentRequest && showRecent.value) recent.value = tracks ?? []
+}
+
+// An old response must not reappear after logout, dismissal or clearing history.
+watch([queueOpen, () => store.authenticated], () => {
+  ++recentRequest
+  showRecent.value = confirmingClear.value = false
+  recent.value = []
+})
+watch([showRecent, () => store.playback.song?.id, () => store.playback.buffering], () => {
+  confirmingClear.value = false
+  if (showRecent.value) void refreshRecent()
+})
 const queuePanel = ref<HTMLElement>()
 const queueButton = ref<HTMLButtonElement>()
 const qualityOpen = ref(false)
@@ -48,6 +86,13 @@ const menuTarget = useOverlayGlass(
   }, 'menu', { scale, triggerX },
 )
 const notice = computed(() => store.playerError || store.likeError)
+const canRest = computed(() => Boolean(props.fullscreen && props.detail && store.playback.playing &&
+  !store.playback.buffering && !store.playerBusy && !shown.value && !volumeOpen.value && !notice.value))
+const { over, resting, opacity } = useFullscreenTransport(canRest, allowMotion)
+const playerTarget = useOverlayGlass(computed(() => Boolean(props.nativePlayer)), playerAnchor, footer, () => {
+  qualityOpen.value = false
+  queueOpen.value = false
+}, 'player', undefined, opacity)
 const noticeAnchor = ref<HTMLElement>()
 const noticePanel = ref<HTMLElement>()
 function dismissNotice() {
@@ -71,6 +116,40 @@ const position = computed(() => {
   return Math.min(store.playback.duration, seek.value ?? store.position)
 })
 const time = (value: number) => `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, '0')}`
+const hoverAt = ref<number>()
+const hoverLyrics = shallowRef<Lyrics>()
+let previewFor: string | undefined
+const previewTime = computed(() => mac && !store.pendingSong ? seek.value ?? hoverAt.value : undefined)
+const previewText = computed(() => {
+  const lyrics = hoverLyrics.value
+  if (previewTime.value === undefined) return ''
+  const timestamp = time(previewTime.value)
+  if (!lyrics?.timed) return timestamp
+  const index = activeLineIndex(lyrics.lines, previewTime.value * 1000)
+  return timestamp + (index < 0 ? '' : '  ' + lyrics.lines[index].text)
+})
+
+// Reuse the detail page cache and reserve no extra glass or windows for a scrub preview.
+function previewSeek(event: PointerEvent) {
+  const id = song.value?.id
+  if (!mac || !id || store.pendingSong || !store.playback.duration || !store.authenticated) return
+  const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  if (!bounds.width) return
+  const ratio = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width))
+  hoverAt.value = ratio * store.playback.duration
+  if (previewFor === id || store.preferences.performanceMode) return
+  previewFor = id
+  void store.loadLyrics(id).then(data => {
+    if (previewFor === id) hoverLyrics.value = data
+  }).catch(() => { /* Time alone remains useful for instrumental tracks and offline playback. */ })
+}
+
+watch([() => displayedSong.value?.id, () => store.authenticated, () => props.detail], () => {
+  previewFor = undefined
+  seek.value = hoverAt.value = undefined
+  hoverLyrics.value = undefined
+})
+
 const liked = computed(() => Boolean(displayedSong.value && store.liked.has(displayedSong.value.id)))
 const modeLabels: Record<PlayMode, string> = {
   loop: '列表循环',
@@ -123,7 +202,7 @@ const removeRouteGuard = useRouter().beforeResolve(async (to, from) => {
   const progress = expand?.effect?.getComputedTiming().progress
   leg = detailLeg(to.name === 'now-playing', progress == null ? undefined : leg.start + (leg.end - leg.start) * progress)
   if (to.name === 'now-playing') await captureCover()
-  queueOpen.value = qualityOpen.value = false
+  volumeOpen.value = queueOpen.value = qualityOpen.value = false
   startBar = wrapper.value?.getBoundingClientRect()
   wrapper.value?.classList.add('transport-morph')
 })
@@ -286,6 +365,7 @@ function outside(event: PointerEvent) {
   // Teleported controls belong to a second document and have a different Node constructor.
   const target = event.target as Node | null
   if (!target?.nodeType) return
+  if (volumeOpen.value && !volumeGroup.value?.contains(target)) volumeOpen.value = false
   // Switching menus is one click. Closing on pointerdown would destroy the
   // shared document before the other button's click can reuse it.
   if (props.nativePlayer && (queueButton.value?.contains(target) || qualityButton.value?.contains(target))) return
@@ -393,6 +473,17 @@ function closeOverlaysOnEscape(event: KeyboardEvent) {
     event.stopPropagation()
     return
   }
+  if (playbackQueue.value?.cancelDrag()) {
+    event.preventDefault()
+    event.stopPropagation()
+    return
+  }
+  if (volumeOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    void showVolume(false)
+    return
+  }
   if (qualityOpen.value) {
     event.preventDefault()
     event.stopPropagation()
@@ -409,7 +500,8 @@ function closeOverlaysOnEscape(event: KeyboardEvent) {
 }
 
 function selectTrack(index: number, track: Song) {
-  void store.act({ type: 'select', index }, track)
+  if (showRecent.value) void store.act({ type: 'play', ids: recent.value.map(song => song.id), start: track.id }, track)
+  else void store.act({ type: 'select', index }, track)
 }
 
 async function toggleDesktopLyrics() {
@@ -448,9 +540,20 @@ onBeforeUnmount(() => {
   <Teleport :to="menuTarget || 'body'" :disabled="!menuTarget">
   <Transition name="panel-up" :css="!nativePlayer">
   <div v-if="shown === 'queue'" :inert="!queueOpen" id="playback-queue" ref="queuePanel" class="queue-panel glass" role="region" aria-label="播放队列" tabindex="-1">
-    <div class="queue-title"><strong>播放队列 <small>{{ store.playback.queue.length }} 首</small></strong></div>
-    <p v-if="!store.playback.queue.length" class="queue-empty">播放歌曲或把它加入队列</p>
-    <PlaybackQueue v-else :queue="store.playback.queue" :current-index="store.playback.index" :reduced-motion="store.preferences.performanceMode" @select="selectTrack" />
+    <div v-if="recentReader" class="queue-title queue-switch">
+      <button type="button" :aria-pressed="!showRecent" @click="showRecent = false">播放队列 <small>{{ store.playback.queue.length }}</small></button>
+      <button type="button" :aria-pressed="showRecent" @click="showRecent = true">最近播放</button>
+      <button v-if="showRecent && recent.length" class="clear-recent" type="button"
+        @click="confirmingClear ? refreshRecent(true) : confirmingClear = true">{{ confirmingClear ? '确认清空' : '清空' }}</button>
+    </div>
+    <div v-else class="queue-title"><strong>播放队列 <small>{{ store.playback.queue.length }} 首</small></strong></div>
+    <template v-if="showRecent">
+      <p v-if="!recent.length" class="queue-empty">还没有播放记录</p>
+      <PlaybackQueue v-else :queue="recent" :current-index="-1" :reduced-motion="store.preferences.performanceMode" @select="selectTrack" />
+    </template>
+    <p v-else-if="!store.playback.queue.length" class="queue-empty">播放歌曲或把它加入队列</p>
+    <PlaybackQueue v-else ref="playbackQueue" :revision="mac && !store.playback.heart ? store.playback.queueVersion : undefined"
+      :move="moveTrack" :queue="store.playback.queue" :current-index="store.playback.index" :reduced-motion="store.preferences.performanceMode" @select="selectTrack" />
   </div>
   </Transition>
   <Transition name="panel-up" :css="!nativePlayer">
@@ -467,7 +570,7 @@ onBeforeUnmount(() => {
   </div>
   </Transition>
   </Teleport>
-  <div ref="wrapper" class="player-wrapper">
+  <div ref="wrapper" class="player-wrapper" :class="{ resting }" :style="opacity < 1 && !playerTarget ? { opacity } : undefined">
     <div v-if="nativePlayer && notice" ref="noticeAnchor" class="notice-anchor" :data-detail="detail" aria-hidden="true" />
     <Teleport :to="noticeTarget || 'body'" :disabled="!noticeTarget">
     <div v-if="notice" ref="noticePanel" class="player-notice glass" role="status">
@@ -478,16 +581,18 @@ onBeforeUnmount(() => {
     <div v-if="nativePlayer" ref="playerAnchor" class="player-anchor" :data-detail="detail" :tabindex="playerTarget ? 0 : -1" role="group" aria-label="音乐播放器"
       @focus="markControl(transportControls()[0])" @blur="markControl()" @keydown="transportKey" :style="playerTarget ? undefined : { position: 'absolute', inset: '0', pointerEvents: 'none' }" />
     <Teleport :to="playerTarget || 'body'" :disabled="!playerTarget">
-    <footer ref="footer" @wheel="scrollLibrary" @pointerdown="outside($event); emit('playerInteraction')" class="player glass" :class="{ 'detail-player': detail }" aria-label="音乐播放器">
+    <footer ref="footer" @pointerenter="over = true" @pointerleave="over = false" @wheel="scrollLibrary" @pointerdown="outside($event); emit('playerInteraction')" class="player glass" :class="{ 'detail-player': detail }" aria-label="音乐播放器">
       <div v-if="!detail" class="now-playing">
         <RouterLink @pointerenter="warmDetail" @focus="warmDetail" class="now-playing-link" :to="{ name: 'now-playing' }" aria-label="打开播放页" title="打开播放页">
           <CoverArt :artwork="displayedSong?.artwork" priority :animate="mac && allowMotion()" />
           <div><strong>{{ displayedSong?.title ?? '暂无播放' }}</strong>
             <small v-if="loadingSound" class="loading-sound" role="status">{{ displayedSong?.artist }} 正在加载音源…</small>
+            <small v-else-if="previewText" class="seek-preview">{{ previewText }}</small>
             <small v-else>{{ displayedSong?.artist ?? '选择一首歌开始' }}</small>
           </div>
         </RouterLink>
       </div>
+      <span v-else-if="previewText" class="seek-preview">{{ previewText }}</span>
       <div class="transport">
         <div class="transport-buttons">
           <button class="icon-button" aria-label="上一首" :disabled="!song || store.playerBusy" @click="store.act({ type: 'previous' })"><SkipBack :size="19" fill="currentColor" /></button>
@@ -497,8 +602,8 @@ onBeforeUnmount(() => {
           <button class="icon-button" aria-label="下一首" :disabled="!store.playback.queue.length || store.playerBusy" @click="store.act({ type: 'next' })"><SkipForward :size="19" fill="currentColor" /></button>
         </div>
         <div class="timeline">
-          <span>{{ time(position) }}</span>
-          <div class="timeline-slider">
+          <span :class="{ 'preview-time': previewTime !== undefined }">{{ time(previewTime ?? position) }}</span>
+          <div class="timeline-slider" @pointerenter="previewSeek" @pointermove="previewSeek" @pointerleave="hoverAt = undefined" @pointercancel="hoverAt = undefined; seek = undefined">
             <button
               v-for="(mark, index) in chorusMarks"
               :key="'mark-' + index"
@@ -518,12 +623,28 @@ onBeforeUnmount(() => {
           <span>{{ time(store.pendingSong?.duration ?? store.playback.duration) }}</span>
         </div>
       </div>
-      <div class="player-actions">
+      <div ref="volumeGroup" class="player-actions" :class="{ 'has-volume': volumeAvailable }">
+        <template v-if="volumeOpen">
+          <button class="icon-button" :aria-label="volumeLevel ? '静音' : '取消静音'" @click="adjustVolume('mute')">
+            <VolumeX v-if="!volumeLevel" :size="18" /><Volume2 v-else :size="18" />
+          </button>
+          <input ref="volumeRange" type="range" min="0" max="100" step="1" :value="volumeLevel"
+            aria-label="播放器音量" :aria-valuetext="volumeLevel + '%'" :style="{ '--range-ratio': String(volumeLevel / 100) }"
+            @input="adjustVolume(Number(($event.target as HTMLInputElement).value))" />
+          <span class="volume-value">{{ volumeLevel }}%</span>
+          <button class="icon-button" aria-label="收起音量" @click="showVolume(false)"><X :size="17" /></button>
+        </template>
+        <template v-else>
         <button v-if="displayedSong && store.authenticated" class="icon-button like-button" :aria-pressed="liked" :aria-label="(liked ? '取消喜欢 ' : '喜欢 ') + displayedSong.title" @click="likeFeedback($event, store.preferences); store.setLiked(displayedSong.id, !liked)"><Heart :size="18" :fill="liked ? 'currentColor' : 'none'" /></button>
         <button v-if="canUseDesktopLyrics" class="icon-button desktop-lyrics-button" :aria-pressed="desktopLyricsOpen" :aria-label="desktopLyricsOpen ? '关闭桌面歌词' : '开启桌面歌词'" :title="desktopLyricsOpen ? '关闭桌面歌词' : '开启桌面歌词'" @click="toggleDesktopLyrics"><Captions :size="18" /></button>
         <button ref="qualityButton" class="icon-button quality-button" :aria-expanded="qualityOpen" :aria-controls="qualityOpen ? 'sound-quality-menu' : undefined" :aria-label="`播放音质：${qualityLabel}`" :title="`播放音质：${qualityLabel}`" @click="toggleQuality"><AudioLines :size="18" /></button>
         <button class="icon-button mode-button" :aria-label="`播放模式：${modeLabel}`" :title="`播放模式：${modeLabel}`" @click="cyclePlayMode"><Repeat1 v-if="store.playback.mode === 'repeat-one'" :size="18" /><Shuffle v-else-if="store.playback.mode === 'shuffle'" :size="18" /><Repeat v-else :size="18" /></button>
+        <button v-if="volumeAvailable" ref="volumeButton" class="icon-button volume-button" aria-label="调节音量"
+          :title="'播放器音量 ' + volumeLevel + '%  ⌘↑ / ⌘↓'" @click="showVolume(true)">
+          <VolumeX v-if="!volumeLevel" :size="18" /><Volume1 v-else-if="volumeLevel <= 50" :size="18" /><Volume2 v-else :size="18" />
+        </button>
         <button ref="queueButton" class="icon-button queue-button" :aria-pressed="queueOpen" :aria-controls="queueOpen ? 'playback-queue' : undefined" aria-label="播放队列" @click="toggleQueue"><ListMusic :size="18" /></button>
+        </template>
       </div>
     </footer>
     </Teleport>

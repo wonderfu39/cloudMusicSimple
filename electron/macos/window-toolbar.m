@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import "window-glass.h"
+#import "media.h"
 #include <string.h>
 
 @interface CloudMusicWindowToolbar : NSToolbar
@@ -62,5 +63,6 @@ NAPI_MODULE_INIT() {
   if (napi_create_function(env, "attachToolbar", NAPI_AUTO_LENGTH, attachToolbar, NULL, &attach) != napi_ok)
     return NULL;
   registerWindowGlass(env, attach);
+  registerMedia(env, attach);
   return attach;
 }

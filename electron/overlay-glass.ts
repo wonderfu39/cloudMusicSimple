@@ -9,6 +9,7 @@ export function overlayGlass(parent: BrowserWindow, toolbar: MacToolbar, kind: O
   let frame: Electron.Rectangle | undefined
   let placed: Electron.Rectangle | undefined
   let pending: NodeJS.Immediate | undefined
+  let alpha = 1
   function placeControls(origin: Electron.Rectangle) {
     if (!popup || !frame) return
     const next = { ...frame, x: origin.x + frame.x, y: origin.y + frame.y }
@@ -66,6 +67,7 @@ export function overlayGlass(parent: BrowserWindow, toolbar: MacToolbar, kind: O
       webPreferences: { ...options.webPreferences, sandbox: true, nodeIntegration: false, contextIsolation: true, preload: undefined },
     })
     popup = child
+    alpha = 1
     child.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     child.webContents.on('will-navigate', event => event.preventDefault())
     child.once('closed', () => { if (popup === child) close() })
@@ -81,10 +83,23 @@ export function overlayGlass(parent: BrowserWindow, toolbar: MacToolbar, kind: O
     const height = Math.min(area.height - y, Math.round(bounds.height * zoom))
     if (width < 1 || height < 1) return false
     const radius = Math.min(width / 2, height / 2, Math.max(0, bounds.radius * zoom))
+    // Detach the hidden lens and park the same controls window. Waking it must not
+    // recreate a renderer or leave an invisible child intercepting lyric scrolling.
+    const opacity = kind === 'player' && bounds.detail && Number.isFinite(bounds.opacity)
+      ? Math.min(1, Math.max(0, bounds.opacity!)) : 1
+    if (!opacity) {
+      hideControls()
+      hide()
+      return true
+    }
+    if (opacity !== alpha) {
+      popup.setOpacity(opacity)
+      alpha = opacity
+    }
     frame = { x, y, width, height }
     const glass = kind === 'menu'
       ? menuGlassFrame({ ...frame, radius }, bounds.scale, bounds.pivot)
-      : { ...frame, radius, detail: kind === 'player' && bounds.detail === true }
+      : { ...frame, radius, opacity, detail: kind === 'player' && bounds.detail === true }
     placeControls(area)
     // The menu's native transform uses the child panel's final unscaled bounds.
     // Only the main process can supply a window handle to the AppKit bridge.
@@ -98,13 +113,15 @@ export function overlayGlass(parent: BrowserWindow, toolbar: MacToolbar, kind: O
   // Forward only form navigation; application shortcuts and IME remain with the key window.
   const formKeys = new Set(['Tab', 'Space', 'Enter', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageDown', 'PageUp'])
   parent.webContents.on('before-input-event', (event, input) => {
+    // Only queue reordering uses Option. Leave system and text-editing shortcuts untouched.
+    const reorder = kind === 'menu' && input.alt && ['ArrowUp', 'ArrowDown'].includes(input.code)
     if (kind === 'player' || kind === 'notice' || !popup?.isVisible() || input.isComposing ||
-        input.control || input.meta || input.alt || !formKeys.has(input.code)) return
+        input.control || input.meta || (input.alt && !reorder) || !formKeys.has(input.code)) return
     event.preventDefault()
     popup.webContents.sendInputEvent({
       type: input.type === 'keyUp' ? 'keyUp' : 'keyDown',
       keyCode: input.code === 'Space' ? ' ' : input.code.replace(/^Arrow/, ''),
-      modifiers: input.shift ? ['shift'] : [],
+      modifiers: reorder ? ['alt'] : input.shift ? ['shift'] : [],
     })
   })
   parent.on('move', moved)

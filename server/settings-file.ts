@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { parseDesktopLyricsSettings, parsePreferences, type DesktopLyricsSettings, type PlayMode, type Preferences } from '../shared/music.ts'
+import { parseVolume, type PlayerVolume } from '../shared/player-volume.ts'
 import { dataDirectory } from './data-directory.ts'
 
 export const settingsDirectory = dataDirectory
@@ -8,6 +9,7 @@ const file = join(settingsDirectory, 'settings.json')
 
 export interface Settings {
   playMode: PlayMode
+  volume?: PlayerVolume
   preferences?: Preferences
   desktopLyrics?: DesktopLyricsSettings
 }
@@ -15,12 +17,14 @@ export interface Settings {
 export function parseSettings(text: string): Settings {
   try {
     const value: unknown = JSON.parse(text)
-    const stored = value && typeof value === 'object' ? value as { playMode?: unknown; preferences?: unknown; desktopLyrics?: unknown } : {}
+    const stored = value && typeof value === 'object' ? value as Partial<Record<keyof Settings, unknown>> : {}
     const playMode = stored.playMode === 'shuffle' || stored.playMode === 'repeat-one' ? stored.playMode : 'loop'
+    const volume = parseVolume(stored.volume)
     const preferences = parsePreferences(stored.preferences)
     const desktopLyrics = parseDesktopLyricsSettings(stored.desktopLyrics)
     return {
       playMode,
+      ...(volume ? { volume } : {}),
       ...(preferences ? { preferences } : {}),
       ...(desktopLyrics ? { desktopLyrics } : {}),
     }

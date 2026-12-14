@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { ResumeQueue } from './listening-session.ts'
 import type { PlaybackPoll, PlaybackSnapshot, PlayerAction, PlayMode, Song } from '../shared/music.ts'
 import { emptyPlayback, maxQueueLength } from '../shared/music.ts'
 import { Mpv, type MpvEvent } from './mpv.ts'
@@ -22,6 +23,7 @@ export interface PlayerTransport {
   close(): void
   /** Optional: bring the transport up early so the first playback does not wait for it. */
   warmup?(): Promise<unknown>
+  setVolume?(level: number): Promise<unknown> | undefined
 }
 
 export class NetworkPlayer {
@@ -55,6 +57,15 @@ export class NetworkPlayer {
     this.order = new PlayOrder(mode)
     this.state.mode = mode
     this.queueLimit = Math.max(1, queueLimit)
+  }
+
+  /** Rehydrate while paused. Even a warmed-up mpv has no source until the user presses Play. */
+  restore(saved: ResumeQueue) {
+    if (this.state.song || !saved.queue[saved.index] || saved.queue.length > this.queueLimit) return
+    this.order.reset(saved.queue.length)
+    this.order.setMode(this.order.current, saved.index)
+    this.apply({ ...saved, song: saved.queue[saved.index], playing: false, buffering: false, queueVersion: randomUUID() })
+    this.notify()
   }
 
   setPlayMode(mode: PlayMode) {
@@ -143,6 +154,8 @@ export class NetworkPlayer {
     }
   }
 
+  setVolume(level: number) { return this.mpv.setVolume?.(level) }
+
   /** Bring the transport up while the interface is idle. */
   async warmup() {
     await this.mpv.warmup?.()
@@ -200,7 +213,7 @@ export class NetworkPlayer {
     this.apply({ queue, index: 0, queueVersion: randomUUID() })
   }
 
-  private async play(queue: Song[], index: number) {
+  private async play(queue: Song[], index: number, resume = 0) {
     const song = queue[index]
     if (!song) return
     const change = this.playbackChange
@@ -215,14 +228,17 @@ export class NetworkPlayer {
       this.loadStarted = performance.now()
       console.info('[playback] source-ms', Math.round(this.loadStarted - started))
     }
-    const options = source.trial ? `start=${source.trial.start},end=${source.trial.end}` : ''
     const duration = source.trial ? source.trial.end - source.trial.start : song.duration
+    // Resolve fresh entitlements first. Never seek outside a newly shortened preview.
+    const position = resume > 0 && resume < duration ? resume : 0
+    const start = (source.trial?.start ?? 0) + position
+    const options = [start || source.trial ? `start=${start}` : '', source.trial ? `end=${source.trial.end}` : ''].filter(Boolean).join(',')
     this.source = source
     this.state = {
       song: source.trial ? { ...song, availability: 'preview' } : song,
       // Store the version with its queue so async samples cannot mix versions and data.
       queueVersion: queue === this.state.queue ? this.state.queueVersion : randomUUID(),
-      queue, index, position: 0, duration, mode: this.order.current, heart: this.heart,
+      queue, index, position, duration, mode: this.order.current, heart: this.heart,
       playing: true, buffering: true, sampledAt: Date.now(),
     }
     await this.replaceStream(source.url, options, true)
@@ -258,7 +274,7 @@ export class NetworkPlayer {
     return this.run(async () => {
       const { queue, index, playing } = this.state
       const song = queue[index]
-      if (!song) return this.read()
+      if (!song || !this.source) return this.read()
       const change = this.playbackChange
       // Sample mpv directly; cached state.position can lag while the UI interpolates.
       let resumeAt = this.state.position
@@ -305,7 +321,7 @@ export class NetworkPlayer {
 
   async read(): Promise<PlaybackSnapshot> {
     const current = this.state
-    if (!this.mpv.started || !current.song || this.awaitingFile) return { ...current, sampledAt: Date.now() }
+    if (!this.source || !this.mpv.started || !current.song || this.awaitingFile) return { ...current, sampledAt: Date.now() }
     const inputs = ['time-pos', 'duration', 'pause', 'paused-for-cache']
     const [position, duration, pause, waiting] = await Promise.all(inputs.map(name =>
       this.mpv.send(['get_property', name]).catch(() => undefined),
@@ -357,6 +373,21 @@ export class NetworkPlayer {
           })
           break
         }
+        case 'move': {
+          // A drag can outlive an enqueue, a remote command or a heart-mode refill.
+          // Match the entire revision before touching positional indices.
+          const { from, to, queueVersion } = action
+          if (this.state.queueVersion !== queueVersion || !this.state.queue[from] || !this.state.queue[to]) {
+            throw new ServiceError(409, 'QUEUE_CHANGED', '播放队列已更新，请重新拖动')
+          }
+          if (from === to) break
+          const queue = this.state.queue.slice()
+          const [moved] = queue.splice(from, 1)
+          queue.splice(to, 0, moved)
+          const index = this.order.move(this.state.index, from, to)
+          this.apply({ queue, index, queueVersion: randomUUID() })
+          break
+        }
         case 'select': {
           if (this.state.queue[action.index]) await this.play(this.state.queue, action.index)
           break
@@ -380,21 +411,21 @@ export class NetworkPlayer {
           this.setPlayMode(action.mode)
           break
         case 'pause':
-          if (this.mpv.started && this.state.song) await this.mpv.send(['set_property', 'pause', true])
+          if (this.source && this.mpv.started && this.state.song) await this.mpv.send(['set_property', 'pause', true])
           this.apply({ playing: false })
           break
         case 'resume':
-          if (!this.state.song || this.state.position >= this.state.duration || !this.mpv.started) {
-            await this.play(this.state.queue, Math.max(0, this.state.index))
+          if (!this.source || !this.state.song || this.state.position >= this.state.duration || !this.mpv.started) {
+            await this.play(this.state.queue, Math.max(0, this.state.index), this.state.position)
           } else {
             await this.mpv.send(['set_property', 'pause', false])
             this.apply({ playing: true })
           }
           break
         case 'seek':
-          if (this.mpv.started && this.state.song) {
+          if (this.state.song) {
             const position = Math.min(action.position, this.state.duration || action.position)
-            await this.mpv.send(['seek', position + (this.source?.trial?.start ?? 0), 'absolute+exact'])
+            if (this.source && this.mpv.started) await this.mpv.send(['seek', position + (this.source.trial?.start ?? 0), 'absolute+exact'])
             this.apply({ position })
           }
           break

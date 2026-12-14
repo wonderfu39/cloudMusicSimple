@@ -1,6 +1,7 @@
 {
   "name": "cloud-music-simple",
   "version": "1.5.4",
+  "macVersion": "1.5.5-mac.1",
   "description": "第三方网易云音乐播放器",
   "main": "dist-electron/main.js",
   "scripts": {
@@ -13,7 +14,8 @@
     "prebuild:desktop": "node scripts/build-mac-toolbar.mjs",
     "build:desktop": "vue-tsc --noEmit && vite build --config vite.electron.config.ts",
     "package": "npm run build:desktop && electron-builder --win nsis",
-    "package:mac": "install-electron && sh scripts/prepare-mpv-mac.sh && npm run build:desktop && electron-builder --mac dmg --arm64",
+    "prepare:mac": "install-electron && sh scripts/prepare-mpv-mac.sh && npm run build:desktop",
+    "package:mac": "npm run prepare:mac && node scripts/package-mac.mjs",
     "test": "node --test"
   },
   "type": "module",

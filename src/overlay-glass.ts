@@ -8,6 +8,7 @@ export function useOverlayGlass(
   active: Ref<boolean>, anchor: Ref<HTMLElement | undefined>, panel: Ref<HTMLElement | undefined>,
   dismiss: () => void, kind: OverlayKind = 'account',
   motion?: { scale: Ref<number>, triggerX: () => number },
+  opacity?: Ref<number>,
 ) {
   const target = shallowRef<HTMLElement>()
   let cleanup: (() => void) | undefined
@@ -81,6 +82,7 @@ export function useOverlayGlass(
         detail: kind === 'player' && anchor.value.dataset.detail === 'true',
         lightInk: doc.body.dataset.ink === 'light',
       }
+      if (opacity) layout.opacity = opacity.value
       if (motion) {
         // AppKit scales the controls and lens together. The browser still hit-tests
         // the full document, so don't activate an unseen row during expansion.
@@ -139,12 +141,14 @@ export function useOverlayGlass(
     const unwatch = watch([anchor, panel], bind, { flush: 'post' })
     // Motion samples are already frame-aligned; adding a second rAF lags the glass.
     const unwatchMotion = motion && watch(motion.scale, update, { flush: 'post' })
+    const unwatchOpacity = opacity && watch(opacity, update, { flush: 'post' })
     const stopResize = onGlassResize(schedule)
     function stop() {
       disposed = true
       cleanup = undefined
       unwatch()
       unwatchMotion?.()
+      unwatchOpacity?.()
       observer.disconnect()
       panelObserver.disconnect()
       appearance.disconnect()

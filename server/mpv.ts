@@ -10,6 +10,10 @@ import { ServiceError } from './player.ts'
 
 type CommandValue = string | number | boolean
 
+let nativeMedia = false
+/** Only relinquish bundled mpv's media commands when AppKit has registered all targets. */
+export function useNativeMediaControls() { nativeMedia = true }
+
 /** Finder supplies a minimal PATH, so prefer the bundled macOS executable and its adjacent libraries. */
 function mpvLaunch() {
   const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
@@ -28,7 +32,12 @@ function mpvLaunch() {
   // audio-only mpv a small local cover instead of its full-size Quick Look
   // thumbnail. Custom executables and Windows retain their original options.
   const cover = mac && file === bundled && resources ? join(resources, 'assets', 'brand-logo.png') : undefined
+  // Keep the small fallback even with media controls disabled. The macOS mpv
+  // bundle can still generate a large Quick Look thumbnail for a local file.
   const options = cover && existsSync(cover) ? ['--cover-art-file=' + cover] : []
+  if (nativeMedia && mac && (file === bundled || file === candidates.at(-1))) {
+    options.push('--input-media-keys=no', '--media-controls=no')
+  }
   return { file, options }
 }
 export type MpvEvent = { event: string; reason?: string; playlist_entry_id?: number }
@@ -48,6 +57,7 @@ export class Mpv {
   private socket?: Socket
   private connecting?: Promise<Socket>
   private sequence = 0
+  private volume = 100
   private pending = new Map<number, { timer: NodeJS.Timeout; finish: (response?: { error?: string; data?: unknown }) => void }>()
   private event: (event: MpvEvent) => void
   private readonly createSpawn: (executable: string, args: string[]) => PlayerSpawn
@@ -60,6 +70,12 @@ export class Mpv {
   }
 
   get started() { return Boolean(this.socket) }
+
+  /** Remember the gain while cold, including changes arriving during the IPC handshake. */
+  setVolume(level: number) {
+    this.volume = level
+    if (this.started) return this.send(['set_property', 'volume', level])
+  }
 
   /** Start the player process before the first command, so playback does not wait for the spawn. */
   async warmup() {
@@ -100,10 +116,11 @@ export class Mpv {
     const name = 'CloudMusicSimple-' + randomUUID()
     const address = process.platform === 'win32' ? '\\\\.\\pipe\\' + name : join(tmpdir(), name)
     const { file, options } = mpvLaunch()
+    const initialVolume = this.volume
     // Keep the platform-specific arguments but spawn off the main thread so
     // Windows image loading cannot stall the window on a cold start.
     const spawn = this.createSpawn(file, [
-      '--idle=yes', '--no-config', '--no-terminal', '--no-video', '--force-window=no', '--tls-verify=yes', '--volume=100',
+      '--idle=yes', '--no-config', '--no-terminal', '--no-video', '--force-window=no', '--tls-verify=yes', '--volume=' + initialVolume,
       ...options,
       '--input-ipc-server=' + address,
     ])
@@ -130,6 +147,7 @@ export class Mpv {
         if (this.spawn !== spawn) { socket.destroy(); break }
         this.socket = socket
         this.listen(socket)
+        if (this.volume !== initialVolume) await this.setVolume(this.volume)
         return socket
       }
       await delay(this.pipeRetryDelayMs)

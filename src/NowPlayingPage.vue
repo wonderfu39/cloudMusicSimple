@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { lastLibraryPage } from './library-navigation'
 import { ChevronLeft, Languages, Music2 } from 'lucide-vue-next'
 import { activeLineIndex } from '../shared/lyrics'
 import { prefersReducedMotion, type Lyrics } from '../shared/music'
 import { bridgeCover, detailMotion, rememberCover, takeCover, visibleCover } from './detail-entry'
 import { useScrollFollow } from './scroll-follow'
 import { useLyricSong } from './lyric-song'
+import { lyricScrollPadding } from './lyric-progress'
 import PlayingArtwork from './PlayingArtwork.vue'
+import TimedLyric from './TimedLyric.vue'
 import { ApiError } from './api'
 import { useMusic } from './store'
 
@@ -65,12 +68,21 @@ const heights = shallowRef<number[]>([])
 const offsets = shallowRef<number[]>([0])
 const first = ref(0)
 const last = ref(0)
-const windowSize = ref({ width: window.innerWidth, height: window.innerHeight })
+const windowSize = ref({ width: window.innerWidth, height: window.innerHeight, viewportHeight: 0, inset: 0 })
 const visibleLines = computed(() => lyricLines.value.slice(first.value, last.value).map((line, offset) => ({ line, index: first.value + offset })))
 const rowGap = computed(() => windowSize.value.width <= 700 || windowSize.value.height <= 760 ? 14 : 18)
-const verticalPadding = computed(() => windowSize.value.height * (windowSize.value.width <= 700 ? .22 : windowSize.value.height <= 760 ? .24 : .3))
+const padding = computed(() => {
+  const { height, width, viewportHeight, inset } = windowSize.value
+  if (mac && timed.value && viewportHeight) {
+    // The lyrics extend behind the floating bar. Only the area above it belongs to the reading line.
+    return lyricScrollPadding(viewportHeight, inset, heights.value[0] ?? 0, heights.value.at(-1) ?? 0)
+  }
+  const space = height * (width <= 700 ? .22 : height <= 760 ? .24 : .3)
+  return { top: space, bottom: space }
+})
+const verticalPadding = computed(() => padding.value.top)
 const totalHeight = computed(() => offsets.value[lyricLines.value.length] ?? 0)
-const spacerHeight = computed(() => verticalPadding.value * 2 + totalHeight.value)
+const spacerHeight = computed(() => verticalPadding.value + padding.value.bottom + totalHeight.value)
 let request = 0
 let rowObserver: ResizeObserver | undefined
 let viewportObserver: ResizeObserver | undefined
@@ -81,7 +93,6 @@ let metricsDirty = false
 let translationDirty = false
 let centerRequested = false
 let viewportWidth = 0
-let inset = 0
 const pendingMeasurements = new Map<number, number>()
 let observedRows = new Set<Element>()
 
@@ -199,8 +210,10 @@ function applyMeasurements() {
   const recenter = metricsDirty || translationDirty
   if (metricsDirty) {
     viewportWidth = width
-    windowSize.value = { width: window.innerWidth, height: window.innerHeight }
-    inset = parseFloat(getComputedStyle(container).scrollPaddingBottom) || 0
+    windowSize.value = {
+      width: window.innerWidth, height: window.innerHeight, viewportHeight: container.clientHeight,
+      inset: parseFloat(getComputedStyle(container).scrollPaddingBottom) || 0,
+    }
   }
   let next = heights.value
   let affectsActive = false
@@ -229,7 +242,10 @@ function applyMeasurements() {
   if (anchor >= 0 && (recenter || changed)) {
     container.scrollTop += verticalPadding.value + offsets.value[anchor] - previousY
   } else if (center || recenter || affectsActive) {
-    scrollActive(recenter || (!center && !followFrame))
+    const immediate = recenter || (!center && !followFrame)
+    // A wrapping last line can grow the spacer. Clamp against its new scroll height.
+    if (mac && (changed || recenter)) void nextTick(() => scrollActive(immediate))
+    else scrollActive(immediate)
   }
   if (changed || center || recenter) updateRange()
 }
@@ -263,7 +279,7 @@ function scrollActive(immediate = false) {
   if (!container || index < 0 || !following.value || !heights.value[index]) return
   // Prefix offsets keep the target independent of whether the active row is currently mounted.
   // Center the current lyric in the readable area while later lines pass behind the bar.
-  const target = verticalPadding.value + offsets.value[index] + (heights.value[index] - container.clientHeight + inset) / 2
+  const target = verticalPadding.value + offsets.value[index] + (heights.value[index] - container.clientHeight + windowSize.value.inset) / 2
   const top = Math.max(0, Math.min(target, container.scrollHeight - container.clientHeight))
   const start = container.scrollTop
   const distance = top - start
@@ -296,12 +312,12 @@ onBeforeRouteLeave(() => {
 
 function goBack() {
   if (router.options.history.state.back) router.back()
-  else void router.push({ name: 'daily' })
+  else void router.replace(lastLibraryPage())
 }
 
 function onKey(event: KeyboardEvent) {
   // A held Escape key repeats after the first press closed an overlay; do not skip past it.
-  if (event.key === 'Escape' && !event.repeat) goBack()
+  if (event.key === 'Escape' && !event.repeat && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) goBack()
 }
 
 watch(lyricSong, () => {
@@ -413,7 +429,8 @@ onBeforeUnmount(() => {
           <div v-else-if="!lyricLines.length" class="lyrics-state">暂无歌词</div>
           <ol v-else ref="list" class="lyrics-list lyrics-virtual" :class="{ untimed: !timed }" :style="{ height: spacerHeight + 'px' }">
             <li v-for="row in visibleLines" :key="`${row.line.timeMs ?? 'text'}-${row.index}`" :data-lyric-index="row.index" :style="{ top: verticalPadding + offsets[row.index] + 'px' }" :class="{ active: row.index === activeIndex }" :aria-current="row.index === activeIndex ? 'true' : undefined" :aria-posinset="row.index + 1" :aria-setsize="lyricLines.length">
-              {{ row.line.text }}
+              <TimedLyric v-if="mac && row.index === activeIndex && row.line.words && !reducedMotion()" :words="row.line.words" />
+              <template v-else>{{ row.line.text }}</template>
               <span v-if="showTranslation && row.line.translation" class="lyric-translation">{{ row.line.translation }}</span>
             </li>
           </ol>

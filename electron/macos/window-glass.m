@@ -310,6 +310,10 @@ static BOOL positionOverlay(NSView *content, napi_env env, napi_value bounds, na
     if (![glass.tintColor isEqual:tint]) glass.tintColor = tint;
   }
   BOOL detail = [name isEqual:@"player"] && flag(env, bounds, "detail");
+  // Only the brief full-screen idle transition fades the surface. At rest the
+  // material always has the system's full specular highlight.
+  CGFloat opacity = detail ? number(env, bounds, "opacity", 1) : 1;
+  if (glass.alphaValue != opacity) glass.alphaValue = opacity;
   NSAppearanceName appearance = (detail || [name isEqual:@"drawer"]) ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua;
   if (![glass.appearance.name isEqual:appearance]) glass.appearance = [NSAppearance appearanceNamed:appearance];
   CGFloat width = number(env, bounds, "width", 0), height = number(env, bounds, "height", 0);

@@ -4,10 +4,12 @@ import { createRequire } from 'node:module'
 import { extname, join, normalize, sep } from 'node:path'
 import { app, BrowserWindow, ipcMain, Menu, nativeImage, screen, shell, Tray, webContents } from 'electron'
 import { dpapiProtector } from '../server/credential-store.ts'
-import { closeAudio, playerHost, playerOrigin, samplePlayback, serveApi, setPlaybackListener, setPlayerPort, setSessionProtector, warmupPlayer, warmupSession } from '../server/index.ts'
+import { closeAudio, controlPlayback, enableMacLogin, rememberLogin, onPerformanceMode, playerVolume, playerHost, playerOrigin, recentTracks, samplePlayback, savePlayback, serveApi, setPlaybackListener, setPlayerPort, setSessionProtector, warmupPlayer, warmupSession } from '../server/index.ts'
 import { electronDevApiPort } from '../server/dev-config.ts'
 import { safeStorageProtector } from './credential-store.ts'
 import { closeDesktopLyrics, getDesktopLyricsWindow, initDesktopLyrics, restoreDesktopLyrics } from './desktop-lyrics.ts'
+import { useNativeMediaControls } from '../server/mpv.ts'
+import { MacMedia, type MediaAddon } from './mac-media.ts'
 import { PlaybackBridge } from './playback-bridge.ts'
 import { rendererUrl } from './renderer-url.ts'
 import { backgroundFile } from '../server/background-file.ts'
@@ -43,6 +45,8 @@ const overlays = new Map<OverlayKind, ReturnType<typeof overlayGlass>>()
 let server: Server | undefined
 let window: InstanceType<typeof BrowserWindow> | undefined
 let tray: InstanceType<typeof Tray> | undefined
+let media: MacMedia | undefined
+const toolbarModule = join(app.isPackaged ? join(process.resourcesPath, 'native') : join(app.getAppPath(), '.local/mac-window'), 'window-toolbar.node')
 let quitting = false
 let shuttingDown = false
 let shutdownComplete = false
@@ -153,9 +157,65 @@ function previewLyrics(id: string | null) {
   if (lyrics && !lyrics.isDestroyed() && lyrics.isVisible()) lyrics.webContents.send('desktop-playback:pending', id)
 }
 
+/** Both the status item and the main window send only player gain changes, never system volume. */
+async function syncVolume(change?: number | 'mute') {
+  const value = await playerVolume(change)
+  media?.volume(value)
+  if (change !== undefined && window && !window.isDestroyed()) window.webContents.send('desktop-playback:volume-changed', value)
+  return value
+}
+
+function mediaCommand(action: string, value = 0) {
+  if (shuttingDown) return
+  if (action === 'show') return showWindow()
+  if (action === 'hidden') return
+  if (action === 'volume' || action === 'mute') {
+    void syncVolume(action === 'mute' ? action : value)
+    return
+  }
+  const current = playbackBridge?.current()
+  if (!current?.song) return
+  const type = action === 'toggle' ? (current.playing ? 'pause' : 'resume') : action
+  if (type === 'seek' && Number.isFinite(value)) {
+    void controlPlayback({ type, position: Math.max(0, value) }).catch(showWindow)
+  } else if (type === 'previous' || type === 'next' || type === 'pause' || type === 'resume') {
+    void controlPlayback({ type }).catch(showWindow)
+  }
+}
+
+function configureMacMedia() {
+  try {
+    const addon: MediaAddon = createRequire(import.meta.url)(toolbarModule)
+    if (!addon.configureMedia(mediaCommand)) return
+    media = new MacMedia(addon)
+    useNativeMediaControls()
+    onPerformanceMode(solid => media?.performanceMode(solid))
+    void syncVolume()
+  } catch {
+    // The original tray and mpv shortcuts remain usable with a missing or older add-on.
+    console.warn('无法启用 macOS 迷你播放器')
+  }
+}
+
 function registerPlaybackBridge() {
+  if (isMac) configureMacMedia()
+  let menuState = ''
   const bridge = new PlaybackBridge({
     sample: samplePlayback,
+    onSnapshot: snapshot => {
+      if (!media) return
+      media.update(snapshot)
+      const state = !snapshot.song ? 'idle' : snapshot.playing ? 'playing' : 'paused'
+      if (state === menuState) return
+      menuState = state
+      app.dock?.setMenu(Menu.buildFromTemplate([
+        { label: '上一首', enabled: !!snapshot.song, click: () => mediaCommand('previous') },
+        { label: snapshot.playing ? '暂停' : '播放', enabled: !!snapshot.song, click: () => mediaCommand('toggle') },
+        { label: '下一首', enabled: !!snapshot.song, click: () => mediaCommand('next') },
+        { type: 'separator' },
+        { label: '显示窗口', click: showWindow },
+      ]))
+    },
     send: (id, snapshot) => {
       const contents = webContents.fromId(id)
       if (contents && !contents.isDestroyed()) contents.send('desktop-playback:changed', snapshot)
@@ -168,6 +228,12 @@ function registerPlaybackBridge() {
     trackedPlaybackSenders.add(sender)
     sender.once('destroyed', () => bridge.unsubscribe(sender.id))
   }
+  ipcMain.handle('desktop-playback:volume', (event, change: unknown) => {
+    if (!isMac || !isMainWindowEvent(event)) throw new Error('Unauthorized volume request')
+    if (change === undefined || change === 'mute' || (typeof change === 'number' && Number.isFinite(change))) return syncVolume(change)
+    throw new Error('Invalid volume')
+  })
+  ipcMain.handle('desktop-playback:recent', (event, clear) => isMainWindowEvent(event) ? recentTracks(clear === true) : [])
   ipcMain.handle('desktop-playback:get-snapshot', event => {
     if (!isPlaybackEvent(event)) throw new Error('Unauthorized playback request')
     track(event.sender)
@@ -251,15 +317,41 @@ function createTray() {
   if (image.isEmpty()) image = nativeImage.createFromPath(process.execPath)
   tray = new Tray(image.resize({ width: 16, height: 16 }))
   tray.setToolTip('CloudMusic Simple')
-  tray.setContextMenu(Menu.buildFromTemplate([
+  const menu = Menu.buildFromTemplate([
     { label: '显示窗口', click: showWindow },
     { type: 'separator' },
     { label: '退出 CloudMusic Simple', click: quitApp },
-  ]))
-  tray.on('click', showWindow)
+  ])
+  if (media) {
+    // On macOS a fixed context menu consumes left-click. Keep it on secondary click instead.
+    tray.on('right-click', () => tray?.popUpContextMenu(menu))
+    tray.on('click', (_event, bounds) => {
+      if (media?.toggle(bounds.x + bounds.width / 2, bounds.y + bounds.height)) {
+        // One fresh sample on open suffices. The non-activating panel owns its visible clock.
+        const previous = playbackBridge?.current()
+        void samplePlayback(previous?.queueVersion || null).then(next => {
+          if (previous === playbackBridge?.current()) playbackBridge?.publish(next)
+        }).catch(() => undefined)
+      }
+    })
+  } else {
+    tray.setContextMenu(menu)
+    tray.on('click', showWindow)
+  }
 }
 
 function registerWindowControls() {
+  // The renderer can be released after two minutes in the tray. Never write browsing queries to disk.
+  let library = ''
+  ipcMain.handle('window:remember-login', (event, value: unknown) => {
+    if (!isMac || !app.isPackaged || !isMainWindowEvent(event) ||
+        (value !== undefined && typeof value !== 'boolean')) throw new Error('Invalid login preference')
+    return rememberLogin(value)
+  })
+  ipcMain.handle('window:library', event => isMainWindowEvent(event) ? library : '')
+  ipcMain.on('window:library', (event, value) => {
+    if (isMainWindowEvent(event) && typeof value === 'string' && value.length <= 32768) library = value
+  })
   ipcMain.on('window:minimize', event => {
     if (isMainWindowEvent(event)) window?.minimize()
   })
@@ -322,9 +414,8 @@ function createWindow(restore?: MainWindowSnapshot) {
   })
   if (hasMacToolbarCorners) {
     // Electron exposes its NSView handle but only AppKit can select the unified toolbar outline.
-    const directory = app.isPackaged ? join(process.resourcesPath, 'native') : join(app.getAppPath(), '.local/mac-window')
     try {
-      const attachToolbar: MacToolbar = createRequire(import.meta.url)(join(directory, 'window-toolbar.node'))
+      const attachToolbar: MacToolbar = createRequire(import.meta.url)(toolbarModule)
       const handle = created.getNativeWindowHandle()
       attachToolbar(handle)
       // A build made with an older SDK exports the entry point but has no glass implementation.
@@ -455,6 +546,10 @@ async function shutdown() {
   setPlaybackListener(undefined)
   playbackBridge?.close()
   playbackBridge = undefined
+  onPerformanceMode()
+  media?.close()
+  media = undefined
+  await savePlayback().catch(() => undefined)
   closeAudio()
   server?.close()
   server = undefined
@@ -481,8 +576,10 @@ if (!app.requestSingleInstanceLock()) {
       // Vite proxies renderer API calls to this fixed loopback server during development.
       startServer(process.env.VITE_DEV_SERVER_URL ? electronDevApiPort : 0),
     ])
-    // The files written before this change stay readable through DPAPI.
-    if (protector) setSessionProtector(protector, dpapiProtector)
+    // Development Electron and the packaged application use different Keychain
+    // identities. Only the installed application manages the opted-in Mac login.
+    if (protector && isMac && app.isPackaged) enableMacLogin(protector)
+    else if (protector && !isMac) setSessionProtector(protector, dpapiProtector)
     mark('server-listening')
     if (protector) mark('protector-ready')
     // Pre-decrypt cookie and validate session while the main window loads its bundle.

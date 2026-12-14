@@ -1,4 +1,4 @@
-import type { LyricLine, Lyrics } from './music.ts'
+import type { LyricLine, LyricWord, Lyrics } from './music.ts'
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -64,9 +64,31 @@ export function parseYrcLines(source: string): Lyrics {
       continue
     }
     const body = line.slice(header[0].length)
-    const segments = [...body.matchAll(/\(\d+,\d+,\d+\)([^()]*)/g)]
-    const text = (segments.length ? segments.map(match => match[1]).join('') : body.replace(/\([^)]*\)/g, '')).trim()
-    if (text) timed.push({ timeMs: Number(header[1]), text })
+    const timeMs = Number(header[1])
+    const endMs = timeMs + Number(header[2])
+    if (!Number.isSafeInteger(endMs)) continue
+    // Split only on timing tags. Parentheses and spaces can be part of the performance.
+    const parts = body.split(/\((\d+),(\d+),\d+\)/)
+    const words: LyricWord[] = []
+    let valid = !parts[0].trim()
+    let last = timeMs
+    for (let i = 1; i < parts.length; i += 3) {
+      const startMs = Number(parts[i])
+      const durationMs = Number(parts[i + 1])
+      if (startMs < last || !durationMs || startMs + durationMs > endMs + 100) valid = false
+      last = startMs
+      if (parts[i + 2]) words.push({ startMs, durationMs, text: parts[i + 2] })
+    }
+    const text = (parts[0] + words.map(word => word.text).join('')).trim()
+    if (!text) continue
+    const result: LyricLine = { timeMs, text }
+    // Cap the work of animating a malformed or exceptionally long row.
+    if (valid && words.length > 1 && words.length <= 128) {
+      words[0].text = words[0].text.trimStart()
+      words[words.length - 1].text = words[words.length - 1].text.trimEnd()
+      result.words = words
+    }
+    timed.push(result)
   }
   return timed.length
     ? { lines: timedLines(timed), timed: true }
@@ -88,12 +110,18 @@ function withTranslation(lyrics: Lyrics, source: string): Lyrics {
 export function normalizeLyrics(value: unknown): Lyrics {
   const body = record(value)
   let lrc = parseLrc(string(record(body.lrc).lyric))
+  const yrc = parseYrcLines(string(record(body.yrc).lyric))
   if (lrc.timed) {
     lrc = withTranslation(lrc, string(record(body.tlyric).lyric))
+    // Preserve translated lines and their clock. Never fit a different recording to this text.
+    const wordsByStart = new Map(yrc.lines.filter(line => line.words).map(line => [line.timeMs, line]))
+    for (const line of lrc.lines) {
+      const match = wordsByStart.get(line.timeMs)
+      if (match?.text === line.text) line.words = match.words
+    }
     if (lrc.lines.some(line => line.translation)) return lrc
   }
 
-  const yrc = parseYrcLines(string(record(body.yrc).lyric))
   if (yrc.timed) {
     // These translations use LRC syntax even when keyed to word-timed originals.
     const translated = withTranslation(yrc, string(record(body.ytlrc).lyric))

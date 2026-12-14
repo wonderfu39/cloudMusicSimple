@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Bookmark, BookmarkCheck, Compass, Disc3, ListMusic, LoaderCircle, RotateCcw } from 'lucide-vue-next'
 import CoverArt from './CoverArt.vue'
 import { ApiError } from './api'
 import { useMusic } from './store'
+import { useLibraryNavigation } from './library-navigation'
 import type { Playlist, PlaylistRecommendations } from '../shared/music'
 
 const store = useMusic()
@@ -53,7 +54,7 @@ function togglePlaylistSubscription(item: Playlist) {
 }
 
 watch(() => store.authenticated, () => { void load() }, { immediate: true })
-onMounted(() => { document.getElementById('main')?.scrollTo(0, 0) })
+useLibraryNavigation(store, () => data.value?.daily)
 onBeforeUnmount(() => { request++ })
 </script>
 

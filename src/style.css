@@ -501,6 +501,14 @@ input[type="range"]::-moz-range-thumb { width: 9px; height: 9px; border-radius: 
 .player-notice { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: fit-content; max-width: 100%; margin: 0 auto 8px; padding: 4px 8px 4px 14px; position: relative; color: var(--ink); border-radius: var(--radius-control); font-size: 14px; }
 .queue-panel { position: fixed; z-index: 7; right: var(--edge); bottom: var(--workspace-bottom); width: min(350px, calc(100vw - 2 * var(--edge))); border-radius: var(--radius-panel); padding: 13px; }
 .queue-title { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 4px; }
+/* Keep tabs inside the existing native queue surface, with room for the return-to-track action. */
+.queue-switch { justify-content: flex-start; flex-wrap: wrap; gap: 4px; padding: 0; }
+.queue-switch button { min-height: 28px; border: 0; border-radius: var(--radius-icon); padding: 0 8px; background: transparent; font-size: 13px; font-weight: 560; }
+.queue-switch button[aria-pressed="true"] { background: var(--hover); color: var(--ink); }
+.queue-switch button[aria-pressed="false"] { color: var(--muted); }
+.queue-switch small { margin-left: 2px; }
+.queue-switch .clear-recent { margin-left: auto; color: var(--brand-ink, var(--brand)); }
+.queue-switch button:hover { background: var(--hover); }
 /* The virtual spacers own the scroll position as rows enter and leave the DOM. */
 .queue-panel ol { list-style: none; padding: 0; margin: 6px 0 0; overflow-y: auto; overflow-anchor: none; max-height: min(52vh, 420px); scrollbar-width: none; }
 .queue-panel ol::-webkit-scrollbar { display: none; }
@@ -850,15 +858,30 @@ html.overlay-document, .overlay-document body { min-width: 0; background: transp
 .mac-shell .outgoing-cover { position: absolute; inset: 0; pointer-events: none; opacity: 0; }
 
 .mac-shell.now-playing-route .player-wrapper { inset-inline: 14px; bottom: 12px; }
+/* Keep the reading position fixed while full-screen transport goes idle. */
+.mac-shell.native-full-screen .player-wrapper.resting { pointer-events: none; }
+.mac-shell.native-full-screen:has(.player-wrapper.resting) .now-playing-header { opacity: 0; pointer-events: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .mac-shell.native-full-screen:not(.performance-mode) .now-playing-header { transition: opacity .2s ease-out; }
+}
 /* AppKit reads the anchor radius; the controls use the same contour in their own window. */
 .mac-shell .player-anchor, .mac-shell .player { border-radius: 32px; }
 /* The detached controls live in their own document. Mark the footer itself so
    its grid can center transport regardless of the number of trailing buttons. */
 .mac-shell .player.detail-player { grid-template-columns: minmax(0, 1fr) min(40%, 470px) minmax(0, 1fr); }
 .detail-player .transport { grid-column: 2; }
+.mac-shell .seek-preview { font-size: 13px; font-variant-numeric: tabular-nums; color: var(--ink); white-space: pre; }
+.detail-player .seek-preview { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: inherit; }
+.mac-shell .timeline .preview-time { color: var(--brand-ink, var(--brand)); font-weight: 600; }
 .detail-player .player-actions { grid-column: 3; }
 /* Both directions measure the final bar before animating. Sidebar resizing alone uses its CSS transition. */
 .mac-shell .player-wrapper.transport-morph { transition: none; }
+/* The detached bar has its own viewport. Size actions from their actual grid column
+   so opening the inline volume slider never displaces the cover or seek position. */
+.player-actions.has-volume { gap: clamp(2px, 1.4%, 8px); }
+.player-actions.has-volume .icon-button { width: clamp(24px, 15%, 32px); }
+.player-actions.has-volume input { min-width: 32px; max-width: 128px; }
+.player-actions.has-volume .volume-value { min-width: 36px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
 .returning-cover { position: fixed; pointer-events: none; z-index: 20; object-fit: cover; transform-origin: top left; border-radius: 8px; }
 .mac-shell.now-playing-route .main-shell { bottom: 0; }
 .mac-shell .now-playing-layout { padding-bottom: 0; }
@@ -873,6 +896,7 @@ html.overlay-document, .overlay-document body { min-width: 0; background: transp
 .mac-shell .now-playing-details .return-lyric { bottom: var(--workspace-bottom); }
 @media (max-width: 630px) {
   .mac-shell .player.detail-player { grid-template-columns: minmax(0, 1fr) auto; }
+  .detail-player .seek-preview { display: none; }
   .detail-player .transport { grid-column: 1; }
   .detail-player .player-actions { grid-column: 2; }
 }
